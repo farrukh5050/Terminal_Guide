@@ -19,6 +19,10 @@
                                             stored as 'op' rows against the topic's
                                             thread. Guarded by TELEGRAM_WEBHOOK_SECRET;
                                             registered with setWebhook (step 7 below).
+     GET  /api/operators/online           → operators signed in to Autocab right now.
+                                            Needs "Authorization: Bearer <ADMIN_KEY>".
+     POST /api/operators/message          → { message, usernames } sent as an Autocab
+                                            operator message. Same ADMIN_KEY header.
      anything else                        → 404
 
    ============================================================
@@ -83,6 +87,11 @@
         wrangler secret put TELEGRAM_BOT_TOKEN       # bot that owns the topics
         wrangler secret put CHAT_ID                  # operator supergroup id
         wrangler secret put TELEGRAM_WEBHOOK_SECRET  # shared with setWebhook (step 7)
+
+      Three more, only for the Autocab ghost API (/api/operators/online):
+        wrangler secret put AUTOCAB_USERNAME         # a dedicated Autocab user
+        wrangler secret put AUTOCAB_PASSWORD
+        wrangler secret put ADMIN_KEY                # any long random string
 
       wrangler secret put only works on a Worker that already exists, so run
       these after the first deploy — otherwise it offers to create an empty
@@ -165,7 +174,7 @@ const MARSHAL_SPOTS = {
 ============================================================ */
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const origin = request.headers.get('Origin') || '';
     const cors = corsHeaders(origin);
 
@@ -203,7 +212,7 @@ export default {
 
     // POST /api/chat/send — passenger → Telegram topic
     if (request.method === 'POST' && url.pathname === '/api/chat/send') {
-      return handleChatSend(request, env, cors);
+      return handleChatSend(request, env, cors, ctx);
     }
 
     // GET /api/chat/messages?bookingId=... — operator replies for the browser to poll
@@ -214,6 +223,16 @@ export default {
     // GET /api/marshal/location — current marshal spot for the passenger button
     if (request.method === 'GET' && url.pathname === '/api/marshal/location') {
       return handleMarshalLocation(env, cors);
+    }
+
+    // GET /api/operators/online — who is signed in to Autocab (ADMIN_KEY only)
+    if (request.method === 'GET' && url.pathname === '/api/operators/online') {
+      return handleOperators(request, env, cors);
+    }
+
+    // POST /api/operators/message { message, usernames } — Autocab operator message (ADMIN_KEY only)
+    if (request.method === 'POST' && url.pathname === '/api/operators/message') {
+      return handleOperators(request, env, cors);
     }
 
     return jsonResponse({ error: 'Not found' }, 404, cors);
@@ -377,7 +396,7 @@ async function editMarshalMessage(env, messageId, spotId) {
    so concurrent passenger+operator writes
    never trample each other.
 ============================================================ */
-async function handleChatSend(request, env, cors) {
+async function handleChatSend(request, env, cors, ctx) {
   let body;
   try {
     body = await request.json();
@@ -411,7 +430,28 @@ async function handleChatSend(request, env, cors) {
     timestamp
   });
 
+  // Also raise it in Autocab as an operator message, so dispatchers see it
+  // without watching Telegram. Alert only: Autocab messages have no thread to
+  // tie a reply to a passenger, so replies still go through the Telegram topic.
+  if (env.AUTOCAB_USERNAME && env.AUTOCAB_PASSWORD) {
+    const who = conv.kind === 'booking' ? topicName(conv.bookingId, terminal) : guestTopicName(conv.guestId);
+    const alert = alertOperators(env, `💬 ${who}: ${trimmed.slice(0, 400)} (reply in Telegram)`);
+    // The passenger should not wait on Autocab.
+    if (ctx) ctx.waitUntil(alert); else await alert;
+  }
+
   return jsonResponse({ ok: true, threadId }, 200, cors);
+}
+
+// Message every operator signed in to Autocab. Best effort: these endpoints
+// are undocumented, and Autocab failing must never break passenger chat.
+async function alertOperators(env, message) {
+  try {
+    const online = await loggedInOperators(env);
+    await messageOperators(env, message, online.map(o => o.operator));
+  } catch (error) {
+    console.error('Autocab alert failed:', error);
+  }
 }
 
 async function handleChatMessages(request, env, cors) {
@@ -749,6 +789,134 @@ function corsHeaders(origin) {
     headers['Vary'] = 'Origin';
   }
   return headers;
+}
+
+/* ============================================================
+   Autocab "ghost" API (undocumented — the one the management
+   portal itself uses). Log in with a normal Autocab user, get back
+   a token plus the per-company API host, then send the token as
+   Authentication-Token. Autocab can change any of this without
+   notice, so callers must treat failures as routine.
+
+   The session lives in the settings table because isolates share
+   no memory: one login serves every isolate until Autocab rejects
+   the token, then ghostFetch logs in again once and retries.
+============================================================ */
+const GHOST_SESSION_KEY = 'ghost:session';
+const GHOST_COMPANY_ID = '3162';
+
+async function ghostLogin(env) {
+  const res = await fetch('https://portal.autocab365.com/api/v1/login/authenticate', {
+    method: 'POST',
+    headers: {
+      'Accept': 'application/json, text/plain, */*',
+      'Content-Type': 'text/plain',
+      'User-Agent': 'Mozilla/5.0',
+      'companyid': GHOST_COMPANY_ID,
+      'username': env.AUTOCAB_USERNAME,
+      'password': env.AUTOCAB_PASSWORD
+    }
+  });
+  if (!res.ok) throw new Error(`Ghost login failed: ${res.status}`);
+  const data = await res.json();
+  const session = { token: data.token, url: data.url.replace(/\/+$/, '') };
+  await env.DB.prepare(`INSERT INTO settings (key, value, updatedAt) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt`)
+    .bind(GHOST_SESSION_KEY, JSON.stringify(session), Date.now()).run();
+  return session;
+}
+
+async function ghostFetch(env, path, init = {}) {
+  const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
+    .bind(GHOST_SESSION_KEY).first();
+  // {me} in a path is the logged-in user's own id: the `aud` claim of the token.
+  const me = token => JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).aud;
+  const call = session => fetch(session.url + path.replace('{me}', () => me(session.token)), {
+    ...init,
+    headers: {
+      'Accept': 'application/json',
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0',
+      'Authentication-Token': session.token
+    }
+  });
+  const res = await call(row ? JSON.parse(row.value) : await ghostLogin(env));
+  // A stored token Autocab no longer accepts: log in afresh and retry once.
+  if (row && (res.status === 401 || res.status === 403)) return call(await ghostLogin(env));
+  return res;
+}
+
+// Who is signed in to Autocab right now: sessions in the operator report
+// with status "Open" (no logout yet). This counts every Autocab app, so a
+// management-portal login shows up alongside dispatchers.
+async function loggedInOperators(env) {
+  const now = Date.now();
+  const body = JSON.stringify({
+    // 24h back so a shift that started before midnight is still in range.
+    From: new Date(now - 24 * 60 * 60 * 1000).toISOString(),
+    To: new Date(now).toISOString(),
+    UserId: null
+  });
+  const latest = new Map(); // operator -> most recent login
+  // ponytail: 10 pages x 100 (Autocab's max page size) = 1000 sessions a day;
+  // raise the cap if the office ever outgrows that.
+  for (let page = 1; page <= 10; page++) {
+    const res = await ghostFetch(env,
+      `/api/ghost/v1/operatortotalsreport?pageno=${page}&pagesize=100`, { method: 'POST', body });
+    if (!res.ok) throw new Error(`Operator report failed: ${res.status}`);
+    const rows = await res.json();
+    for (const r of rows) {
+      if (r.status === 'Open' && !(latest.get(r.operator) > r.login)) latest.set(r.operator, r.login);
+    }
+    if (rows.length < 100) break;
+  }
+  return [...latest].map(([operator, login]) => ({ operator, login }));
+}
+
+// Send an Autocab operator message (what F11 → F1 does in Booking & Dispatch)
+// from the worker's own Autocab user. Returns the usernames it was sent to;
+// names Autocab does not know are dropped.
+async function messageOperators(env, message, usernames) {
+  const res = await ghostFetch(env, '/api/ghostcompanion/v1/users');
+  if (!res.ok) throw new Error(`User list failed: ${res.status}`);
+  const wanted = new Set(usernames.map(name => name.toLowerCase()));
+  // The user list carries staff personal details: use id and username only,
+  // and never log or return the rows.
+  const recipients = (await res.json()).filter(user => wanted.has(user.username.toLowerCase()));
+  if (recipients.length) {
+    const sent = await ghostFetch(env, '/api/ghostcompanion/v1/users/{me}/messages', {
+      method: 'POST',
+      body: JSON.stringify({ message, recipientIds: recipients.map(user => user.id), sentToAll: false })
+    });
+    if (!sent.ok) throw new Error(`Operator message failed: ${sent.status}`);
+  }
+  return recipients.map(user => user.username);
+}
+
+// GET lists who is online; POST { message, usernames } messages those operators.
+// Staff names are not public: fail closed unless the caller presents ADMIN_KEY.
+async function handleOperators(request, env, cors) {
+  if (!env.ADMIN_KEY || request.headers.get('Authorization') !== `Bearer ${env.ADMIN_KEY}`) {
+    return jsonResponse({ error: 'Forbidden' }, 403, cors);
+  }
+  if (!env.AUTOCAB_USERNAME || !env.AUTOCAB_PASSWORD) {
+    return jsonResponse({ error: 'Server not configured' }, 500, cors);
+  }
+  try {
+    if (request.method === 'GET') {
+      return jsonResponse({ operators: await loggedInOperators(env) }, 200, cors);
+    }
+    const { message, usernames } = await request.json().catch(() => ({}));
+    if (typeof message !== 'string' || !message.trim() || message.length > 500 ||
+        !Array.isArray(usernames) || !usernames.length || usernames.some(name => typeof name !== 'string')) {
+      return jsonResponse({ error: 'Need message (max 500 chars) and usernames' }, 400, cors);
+    }
+    return jsonResponse({ sentTo: await messageOperators(env, message.trim(), usernames) }, 200, cors);
+  } catch (error) {
+    console.error('Operators request failed:', error);
+    // The message carries only an upstream status code, and the caller is an admin.
+    return jsonResponse({ error: error.message }, 502, cors);
+  }
 }
 
 function jsonResponse(data, status, cors) {
