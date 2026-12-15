@@ -23,6 +23,11 @@
                                             Needs "Authorization: Bearer <ADMIN_KEY>".
      POST /api/operators/message          → { message, usernames } sent as an Autocab
                                             operator message. Same ADMIN_KEY header.
+     GET  /api/autocab/bots               → Autocab user ids of the chat pool.
+     POST /api/autocab/reply              → { id, recipientId, message, sentTime }: an
+                                            operator's Autocab reply to a pool user,
+                                            stored in that passenger's chat. Both are
+                                            for autocab-listener.mjs, same ADMIN_KEY header.
      anything else                        → 404
 
    ============================================================
@@ -42,10 +47,16 @@
    messages   id (PK) · threadId · source ('px'|'op') · fromUser
               ('passenger'|'operator') · text · timestamp (ms since epoch)
 
+     plus autocabId, Autocab's message id on a reply that came from Autocab
+     (UNIQUE, so the same reply is never stored twice).
+
      Written only through putChatMessage(). One row per message means no
      read-modify-write, so passenger and operator writes cannot trample
      each other the way they could in KV. Read back by handleChatMessages(),
      which maps fromUser → `from` for the frontend.
+
+   chat_bots  username (PK) · userId · convKey · assignedAt · lastUsed
+              the Autocab chat pool: see "Autocab chat pool" below.
 
    ============================================================
    DEPLOYING (one-off setup)
@@ -79,7 +90,10 @@
       wrangler.toml and fails with "couldn't find a D1 DB" from anywhere else.
 
       schemas.sql uses IF NOT EXISTS, so it can be reapplied to create
-      missing tables and indexes without deleting existing data.
+      missing tables and indexes without deleting existing data. A database
+      from before Autocab replies needs this once first, as IF NOT EXISTS
+      cannot add a column:
+        wrangler d1 execute chat-db --remote --command "ALTER TABLE messages ADD COLUMN autocabId INTEGER"
 
    5. Secrets — all four are required. Mirror them in .dev.vars for local
       dev (that file is not committed):
@@ -92,6 +106,11 @@
         wrangler secret put AUTOCAB_USERNAME         # a dedicated Autocab user
         wrangler secret put AUTOCAB_PASSWORD
         wrangler secret put ADMIN_KEY                # any long random string
+
+      Two more, only for answering passengers from Autocab. Without them
+      chat alerts end "(reply in Telegram)", as before:
+        wrangler secret put AUTOCAB_CHAT_USERS       # pool usernames: chat1,chat2,chat3
+        wrangler secret put AUTOCAB_CHAT_PASSWORD    # the one password they share
 
       wrangler secret put only works on a Worker that already exists, so run
       these after the first deploy — otherwise it offers to create an empty
@@ -233,6 +252,12 @@ export default {
     // POST /api/operators/message { message, usernames } — Autocab operator message (ADMIN_KEY only)
     if (request.method === 'POST' && url.pathname === '/api/operators/message') {
       return handleOperators(request, env, cors);
+    }
+
+    // GET /api/autocab/bots, POST /api/autocab/reply — for autocab-listener.mjs (ADMIN_KEY only)
+    if ((request.method === 'GET' && url.pathname === '/api/autocab/bots') ||
+        (request.method === 'POST' && url.pathname === '/api/autocab/reply')) {
+      return handleAutocabChat(request, env, cors);
     }
 
     return jsonResponse({ error: 'Not found' }, 404, cors);
@@ -431,11 +456,10 @@ async function handleChatSend(request, env, cors, ctx) {
   });
 
   // Also raise it in Autocab as an operator message, so dispatchers see it
-  // without watching Telegram. Alert only: Autocab messages have no thread to
-  // tie a reply to a passenger, so replies still go through the Telegram topic.
+  // without watching Telegram, and can answer it there (see "Autocab chat pool").
   if (env.AUTOCAB_USERNAME && env.AUTOCAB_PASSWORD) {
     const who = conv.kind === 'booking' ? topicName(conv.bookingId, terminal) : guestTopicName(conv.guestId);
-    const alert = alertOperators(env, `💬 ${who}: ${trimmed.slice(0, 400)} (reply in Telegram)`);
+    const alert = alertOperators(env, conv, `💬 ${who}: ${trimmed.slice(0, 400)}`);
     // The passenger should not wait on Autocab.
     if (ctx) ctx.waitUntil(alert); else await alert;
   }
@@ -443,12 +467,27 @@ async function handleChatSend(request, env, cors, ctx) {
   return jsonResponse({ ok: true, threadId }, 200, cors);
 }
 
-// Message every operator signed in to Autocab. Best effort: these endpoints
-// are undocumented, and Autocab failing must never break passenger chat.
-async function alertOperators(env, message) {
+// Message every operator signed in to Autocab, from the conversation's own
+// pool user so a Reply in Autocab finds its way back. With no pool user to be
+// had, or one that cannot send, it is an alert from the worker's own user that
+// says where to reply. Best effort: these endpoints are undocumented, and
+// Autocab failing must never break passenger chat.
+async function alertOperators(env, conv, message) {
   try {
-    const online = await loggedInOperators(env);
-    await messageOperators(env, message, online.map(o => o.operator));
+    const pool = chatPool(env).map(name => name.toLowerCase());
+    // The pool users show as signed in too; they are not operators.
+    const online = (await loggedInOperators(env)).map(o => o.operator)
+      .filter(name => !pool.includes(name.toLowerCase()));
+    const bot = online.length ? await claimChatBot(env, conv.key) : null;
+    if (bot) {
+      try {
+        await messageOperators(env, message, online, bot);
+        return;
+      } catch (error) {
+        console.error('Chat pool user could not send, alerting instead:', error);
+      }
+    }
+    await messageOperators(env, `${message} (reply in Telegram)`, online);
   } catch (error) {
     console.error('Autocab alert failed:', error);
   }
@@ -805,7 +844,18 @@ function corsHeaders(origin) {
 const GHOST_SESSION_KEY = 'ghost:session';
 const GHOST_COMPANY_ID = '3162';
 
-async function ghostLogin(env) {
+// The worker's own Autocab user, or a chat pool user: each has its own session.
+function ghostAccount(env, chatUser) {
+  return chatUser
+    ? { username: chatUser, password: env.AUTOCAB_CHAT_PASSWORD, key: `${GHOST_SESSION_KEY}:${chatUser}` }
+    : { username: env.AUTOCAB_USERNAME, password: env.AUTOCAB_PASSWORD, key: GHOST_SESSION_KEY };
+}
+
+// A logged-in user's own id: the `aud` claim of the token.
+const ghostUserId = token => Number(JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).aud);
+
+async function ghostLogin(env, chatUser) {
+  const account = ghostAccount(env, chatUser);
   const res = await fetch('https://portal.autocab365.com/api/v1/login/authenticate', {
     method: 'POST',
     headers: {
@@ -813,8 +863,8 @@ async function ghostLogin(env) {
       'Content-Type': 'text/plain',
       'User-Agent': 'Mozilla/5.0',
       'companyid': GHOST_COMPANY_ID,
-      'username': env.AUTOCAB_USERNAME,
-      'password': env.AUTOCAB_PASSWORD
+      'username': account.username,
+      'password': account.password
     }
   });
   if (!res.ok) throw new Error(`Ghost login failed: ${res.status}`);
@@ -822,16 +872,21 @@ async function ghostLogin(env) {
   const session = { token: data.token, url: data.url.replace(/\/+$/, '') };
   await env.DB.prepare(`INSERT INTO settings (key, value, updatedAt) VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt`)
-    .bind(GHOST_SESSION_KEY, JSON.stringify(session), Date.now()).run();
+    .bind(account.key, JSON.stringify(session), Date.now()).run();
+  if (chatUser) {
+    // A reply names its pool user by Autocab id, and only a login tells us that id.
+    await env.DB.prepare(`INSERT INTO chat_bots (username, lastUsed, userId) VALUES (?, 0, ?)
+      ON CONFLICT(username) DO UPDATE SET userId = excluded.userId`)
+      .bind(chatUser, ghostUserId(session.token)).run();
+  }
   return session;
 }
 
-async function ghostFetch(env, path, init = {}) {
+async function ghostFetch(env, path, init = {}, chatUser) {
   const row = await env.DB.prepare('SELECT value FROM settings WHERE key = ?')
-    .bind(GHOST_SESSION_KEY).first();
-  // {me} in a path is the logged-in user's own id: the `aud` claim of the token.
-  const me = token => JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).aud;
-  const call = session => fetch(session.url + path.replace('{me}', () => me(session.token)), {
+    .bind(ghostAccount(env, chatUser).key).first();
+  // {me} in a path is the logged-in user's own id.
+  const call = session => fetch(session.url + path.replace('{me}', () => ghostUserId(session.token)), {
     ...init,
     headers: {
       'Accept': 'application/json',
@@ -840,9 +895,9 @@ async function ghostFetch(env, path, init = {}) {
       'Authentication-Token': session.token
     }
   });
-  const res = await call(row ? JSON.parse(row.value) : await ghostLogin(env));
+  const res = await call(row ? JSON.parse(row.value) : await ghostLogin(env, chatUser));
   // A stored token Autocab no longer accepts: log in afresh and retry once.
-  if (row && (res.status === 401 || res.status === 403)) return call(await ghostLogin(env));
+  if (row && (res.status === 401 || res.status === 403)) return call(await ghostLogin(env, chatUser));
   return res;
 }
 
@@ -874,23 +929,123 @@ async function loggedInOperators(env) {
 }
 
 // Send an Autocab operator message (what F11 → F1 does in Booking & Dispatch)
-// from the worker's own Autocab user. Returns the usernames it was sent to;
-// names Autocab does not know are dropped.
-async function messageOperators(env, message, usernames) {
+// from the worker's own Autocab user, or from chatUser when given. Returns the
+// usernames it was sent to; names Autocab does not know are dropped.
+async function messageOperators(env, message, usernames, chatUser) {
   const res = await ghostFetch(env, '/api/ghostcompanion/v1/users');
   if (!res.ok) throw new Error(`User list failed: ${res.status}`);
   const wanted = new Set(usernames.map(name => name.toLowerCase()));
   // The user list carries staff personal details: use id and username only,
-  // and never log or return the rows.
-  const recipients = (await res.json()).filter(user => wanted.has(user.username.toLowerCase()));
-  if (recipients.length) {
+  // and never log or return the rows. Users with operator messages switched
+  // off in Autocab are left out.
+  const recipients = (await res.json())
+    .filter(user => wanted.has(user.username.toLowerCase()) && user.receiveOperatorMessage !== false);
+  // Autocab refuses a message with more than 10 recipients, so they go in tens.
+  for (let i = 0; i < recipients.length; i += 10) {
     const sent = await ghostFetch(env, '/api/ghostcompanion/v1/users/{me}/messages', {
       method: 'POST',
-      body: JSON.stringify({ message, recipientIds: recipients.map(user => user.id), sentToAll: false })
-    });
-    if (!sent.ok) throw new Error(`Operator message failed: ${sent.status}`);
+      body: JSON.stringify({ message, recipientIds: recipients.slice(i, i + 10).map(user => user.id), sentToAll: false })
+    }, chatUser);
+    // Autocab's own words go to the log only: the next refusal explains itself.
+    if (!sent.ok) {
+      console.error('Autocab refused an operator message:', (await sent.text().catch(() => '')).slice(0, 300));
+      throw new Error(`Operator message failed: ${sent.status}`);
+    }
   }
   return recipients.map(user => user.username);
+}
+
+/* ============================================================
+   Autocab chat pool — operators answer passengers with Autocab's
+   own Reply button.
+   An Autocab reply names only its recipient, never the message it
+   answers. So each conversation borrows its own Autocab user from a
+   small pool (AUTOCAB_CHAT_USERS): the passenger's messages are sent
+   from that user, and a reply addressed to that user belongs to that
+   conversation. autocab-listener.mjs holds the socket the replies
+   arrive on (a Worker cannot) and posts each one here.
+============================================================ */
+const CHAT_BOT_IDLE_MS = 2 * 60 * 60 * 1000;
+
+const chatPool = env => (env.AUTOCAB_CHAT_USERS || '').split(',').map(name => name.trim()).filter(Boolean);
+
+// The pool user for this conversation: the one it already has, else one never
+// used, else the one quiet longest if that is over two hours. Null when all
+// are busy. One UPDATE, so two conversations cannot take the same user.
+// ponytail: an operator answering a reused user's OLD message reaches its new
+// passenger. A bigger pool or a longer CHAT_BOT_IDLE_MS makes that rarer.
+async function claimChatBot(env, convKey) {
+  const pool = chatPool(env);
+  if (!pool.length) return null;
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO chat_bots (username, lastUsed) VALUES ${pool.map(() => '(?, 0)').join(', ')}`
+  ).bind(...pool).run();
+  const bot = await env.DB.prepare(
+    `UPDATE chat_bots SET
+       assignedAt = CASE WHEN convKey IS ?1 THEN assignedAt ELSE ?2 END,
+       convKey = ?1, lastUsed = ?2
+     WHERE username = (
+       SELECT username FROM chat_bots
+       WHERE username IN (${pool.map((_, i) => `?${i + 4}`).join(', ')})
+         AND (convKey IS ?1 OR convKey IS NULL OR lastUsed < ?3)
+       ORDER BY (convKey IS ?1) DESC, lastUsed LIMIT 1)
+     RETURNING username`
+  ).bind(convKey, now, now - CHAT_BOT_IDLE_MS, ...pool).first();
+  return bot ? bot.username : null;
+}
+
+// The pool's Autocab user ids, which is how a reply names its recipient.
+// Only a login reveals one, so a pool user never used yet is logged in now.
+async function chatBotIds(env) {
+  for (const username of chatPool(env)) {
+    const known = await env.DB.prepare('SELECT userId FROM chat_bots WHERE username = ?').bind(username).first();
+    if (!known?.userId) {
+      await ghostLogin(env, username).catch(error => console.error('A chat pool user could not log in:', error.message));
+    }
+  }
+  const { results } = await env.DB.prepare('SELECT userId FROM chat_bots WHERE userId IS NOT NULL').all();
+  return results.map(row => row.userId);
+}
+
+// For autocab-listener.mjs. Fails closed without ADMIN_KEY: anyone who could
+// post here could put words in an operator's mouth.
+async function handleAutocabChat(request, env, cors) {
+  if (!env.ADMIN_KEY || request.headers.get('Authorization') !== `Bearer ${env.ADMIN_KEY}`) {
+    return jsonResponse({ error: 'Forbidden' }, 403, cors);
+  }
+  try {
+    if (request.method === 'GET') return jsonResponse({ userIds: await chatBotIds(env) }, 200, cors);
+
+    // One operator message, as Autocab gave it.
+    const m = await request.json().catch(() => null);
+    const sent = Date.parse(m?.sentTime);
+    if (!Number.isSafeInteger(m?.id) || !Number.isSafeInteger(m.recipientId) ||
+        typeof m.message !== 'string' || !m.message.trim() || Number.isNaN(sent)) {
+      return jsonResponse({ error: 'Need id, recipientId, message and sentTime' }, 400, cors);
+    }
+    const text = m.message.trim();
+    // Stored in the conversation its pool user holds, unless it was sent before
+    // the user was given that conversation (an old reply found in history; a
+    // minute's grace for the two clocks). The unique index on autocabId makes a
+    // repeat a no-op, so the listener may send the same reply again and again.
+    const stored = await env.DB.prepare(
+      `INSERT OR IGNORE INTO messages (threadId, source, fromUser, text, timestamp, autocabId)
+       SELECT t.threadId, 'op', 'operator', ?, ?, ?
+       FROM chat_bots b JOIN threads t ON t.convKey = b.convKey
+       WHERE b.userId = ? AND b.assignedAt <= ?
+       RETURNING threadId`
+    ).bind(text, Date.now(), m.id, m.recipientId, sent + 60000).first();
+    if (stored) {
+      // Show it in the Telegram topic too, so nobody there answers a second time.
+      await sendMessageToTopic(env, stored.threadId, `↩️ Autocab reply: ${text}`)
+        .catch(error => console.error('Telegram copy of Autocab reply failed:', error));
+    }
+    return jsonResponse({ stored: Boolean(stored) }, 200, cors);
+  } catch (error) {
+    console.error('Autocab chat request failed:', error);
+    return jsonResponse({ error: error.message }, 502, cors);
+  }
 }
 
 // GET lists who is online; POST { message, usernames } messages those operators.

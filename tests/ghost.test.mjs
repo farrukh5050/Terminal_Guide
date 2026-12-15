@@ -106,6 +106,25 @@ test('operator messages go from the worker user to the named usernames only', as
   assert.equal(posts.length, 1);
 });
 
+test('more than ten recipients go out ten at a time, which is the most Autocab takes', async t => {
+  const { env } = setup(t);
+  const staff = Array.from({ length: 23 }, (_, i) => ({ id: 500 + i, username: `op${i}` }));
+  const sizes = [];
+  globalThis.fetch.mock.mockImplementation(async (url, options) => {
+    if (url.endsWith('/login/authenticate')) return Response.json({ token: `h.${btoa(JSON.stringify({ aud: 300 }))}.s`, url: 'https://ghost.test' });
+    if (url.endsWith('/v1/users')) return Response.json(staff);
+    sizes.push(JSON.parse(options.body).recipientIds.length);
+    return Response.json({});
+  });
+  const res = await worker.fetch(new Request('https://test/api/operators/message', {
+    method: 'POST', headers: { Authorization: 'Bearer admin' },
+    body: JSON.stringify({ message: 'hi', usernames: staff.map(user => user.username) })
+  }), env);
+
+  assert.equal((await res.json()).sentTo.length, 23);
+  assert.deepEqual(sizes, [10, 10, 3]);
+});
+
 test('a passenger chat message also alerts signed-in operators, and survives Autocab failing', async t => {
   const { DatabaseSync } = await import('node:sqlite');
   const { readFileSync } = await import('node:fs');

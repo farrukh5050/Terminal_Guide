@@ -2,7 +2,7 @@
 
 A mobile-first web app that takes an arriving passenger from booking ID to
 driver, with step-by-step landmarks through Manchester Airport and a live
-chat whose operator side is plain Telegram.
+chat that operators answer from Telegram or with Autocab's own Reply button.
 
 ## Files
 
@@ -14,7 +14,8 @@ chat whose operator side is plain Telegram.
 | `public/i18n.js` | Every user-facing string, in 5 languages (EN, ES, AR, 简, 繁) |
 | `public/photos/` | Landmark photos for each terminal's steps |
 | `worker.js` | **Backend** — Cloudflare Worker: Autocab, Telegram, D1 |
-| `schemas.sql` | D1 tables (`threads`, `messages`, `settings`) |
+| `autocab-listener.mjs` | Small Node program that passes Autocab replies to the Worker |
+| `schemas.sql` | D1 tables (`threads`, `messages`, `settings`, `chat_bots`) |
 | `tests/` | `node --test` suites, no framework |
 
 ## Architecture
@@ -28,6 +29,11 @@ chat whose operator side is plain Telegram.
         +--> Autocab API              booking status, tracking link, driver, vehicle
         +--> Telegram supergroup      one Topic per passenger; operators just reply
         +--> D1 "chat-db"             topic mapping, chat history, marshal location
+        +--> Autocab operator messages   each chat message, sent from a pool user
+                    ^
+                    |
+   autocab-listener.mjs (Node, one copy, always running)
+        holds Autocab's message socket and posts operator replies to the Worker
 ```
 
 **Why a backend?** The Autocab subscription key cannot live in the browser —
@@ -54,6 +60,66 @@ passenger's browser within about 3 seconds.
 
 Passengers without a booking (or who open chat from the footer) get a guest
 conversation keyed to a localStorage ID, so their thread survives a reload.
+
+## Replying from Autocab
+
+An Autocab reply names only the user it is sent to, not the message it
+answers. So each conversation borrows its own Autocab user from a small pool:
+
+1. A passenger sends a chat message. It goes to the Telegram topic as always,
+   and to every signed-in operator in Autocab **from a pool user**:
+   `💬 BK 18777900 · T2: Where is my driver?`
+2. An operator clicks **Reply**. Autocab addresses the reply to that pool user.
+3. `autocab-listener.mjs` sees it and posts it to the Worker, which puts it in
+   that pool user's conversation. The passenger's page shows it within about
+   3 seconds, and the Telegram topic gets a copy (`↩️ Autocab reply: …`).
+
+A conversation keeps its pool user. When all are taken, the one quiet longest
+is handed to the next passenger, provided it has been quiet for two hours;
+otherwise the message goes out as before, ending `(reply in Telegram)`.
+
+Setup:
+
+1. Create the pool users in Autocab, e.g. `chat1`, `chat2`, `chat3`, all with
+   the same password. Their names are what operators see as the sender.
+2. Tell the Worker (`ADMIN_KEY`, `AUTOCAB_USERNAME` and `AUTOCAB_PASSWORD`
+   must already be set):
+
+   ```bash
+   npx wrangler secret put AUTOCAB_CHAT_USERS      # chat1,chat2,chat3
+   npx wrangler secret put AUTOCAB_CHAT_PASSWORD
+   ```
+
+3. A database from before this feature needs one new column, once, then the
+   schema again for the new table and index. Neither touches existing rows:
+
+   ```bash
+   npx wrangler d1 execute chat-db --remote --command "ALTER TABLE messages ADD COLUMN autocabId INTEGER"
+   npx wrangler d1 execute chat-db --remote --file=schemas.sql
+   ```
+
+4. `npx wrangler deploy`
+5. On a machine that stays on (Node 22+), create `.env.listener` with
+   `AUTOCAB_USERNAME`, `AUTOCAB_PASSWORD` (any Autocab user), `WORKER_URL`
+   (`https://api-manair.bshire.co.uk`) and `ADMIN_KEY`, then run **one** copy:
+
+   ```bash
+   node --env-file=.env.listener autocab-listener.mjs
+   ```
+
+Limits worth knowing:
+
+- If an operator replies to an **old** popup after its pool user has moved to
+  another passenger, the new passenger gets that reply. A bigger pool makes
+  this rarer; `CHAT_BOT_IDLE_MS` in `worker.js` sets the two hours.
+- The listener keeps nothing on disk. Each time it connects it re-reads the
+  last two days of Autocab's message history, so replies sent while it was
+  down still arrive. That history read is untested for pool users: after
+  setup, stop the listener, reply to a chat in Autocab, start it again, and
+  check the reply reaches the passenger.
+- These Autocab endpoints are undocumented and can change. When they fail,
+  chat carries on through Telegram.
+- A reply typed in Telegram does not show in Autocab.
 
 ## Running it locally
 
@@ -98,10 +164,11 @@ once first.
 ## Tests
 
 ```bash
-node --test tests/
+node --test
 ```
 
 Plain `node:test` with `node:sqlite` standing in for D1, so the real SQL runs.
+Telegram and Autocab are stand-ins: no test sends a real message.
 
 ## Customising
 
