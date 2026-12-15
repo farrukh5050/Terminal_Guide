@@ -69,10 +69,10 @@
      each other the way they could in KV. Read back by handleChatMessages(),
      which maps fromUser → `from` for the frontend.
 
-   chat_bots  username (PK) · userId · convKey · assignedAt · lastUsed · reused
+   chat_bots  username (PK) · userId · convKey · assignedAt · lastUsed
               the Autocab chat pool: see "Autocab chat pool" below, which
-              also explains chat_refs (each conversation's "#412" code)
-              and chat_audience (who a conversation's messages went to).
+              also explains chat_audience (who a conversation's messages
+              went to).
 
    rate_limits  key (PK) · windowStart · count — see "Rate limits" below.
 
@@ -531,13 +531,7 @@ async function alertOperators(env, conv, message) {
           `INSERT OR IGNORE INTO chat_audience (convKey, userId, username)
            SELECT ?, value ->> 'id', value ->> 'username' FROM json_each(?)`
         ).bind(conv.key, JSON.stringify(recipients)).run();
-        // The conversation's code, the same for as long as it lives. It leads
-        // the message because a reply that starts with it cannot go astray.
-        const { ref } = await env.DB.prepare(
-          `INSERT INTO chat_refs (convKey) VALUES (?)
-           ON CONFLICT(convKey) DO UPDATE SET convKey = excluded.convKey RETURNING ref`
-        ).bind(conv.key).first();
-        await sendOperatorMessage(env, `#${ref} ${message}`, recipients, bot);
+        await sendOperatorMessage(env, message, recipients, bot);
         return;
       } catch (error) {
         console.error('Chat pool user could not send, alerting instead:', error);
@@ -607,7 +601,8 @@ const bookingCache = new Map();
 // Is this a real booking that is still live? Answers with the status code the
 // passenger's request should get: 200, or a key of BOOKING_ERRORS. Every route
 // that acts on a booking id asks, not only the first lookup. `fresh` skips the
-// cache and also returns Autocab's booking, for the lookup itself.
+// cache and also returns Autocab's booking, for the lookup itself. Without an
+// ip it is the worker's own question (claimChatBot), which no guess limit counts.
 async function checkBooking(env, ip, bookingId, fresh) {
   const cached = bookingCache.get(bookingId);
   if (!fresh && cached && Date.now() - cached.at < BOOKING_TTL_MS) return cached;
@@ -616,7 +611,7 @@ async function checkBooking(env, ip, bookingId, fresh) {
     return { code: 500 };
   }
   // Someone trying ids until one works: no more answers for a while.
-  if (await overLimit(env, 'guess', ip, 0)) return { code: 429 };
+  if (ip && await overLimit(env, 'guess', ip, 0)) return { code: 429 };
 
   let code, booking;
   try {
@@ -638,7 +633,7 @@ async function checkBooking(env, ip, bookingId, fresh) {
     // Autocab is not answering: a booking it confirmed earlier carries on.
     return !fresh && cached?.code === 200 ? cached : { code };
   }
-  if (code !== 200) await overLimit(env, 'guess', ip);
+  if (ip && code !== 200) await overLimit(env, 'guess', ip);
   if (code !== 404) {
     if (bookingCache.size > 1000) bookingCache.clear();
     bookingCache.set(bookingId, { code, at: Date.now() });
@@ -1045,7 +1040,7 @@ async function ghostLogin(env, chatUser) {
     .bind(account.key, JSON.stringify(session), Date.now()).run();
   if (chatUser) {
     // A reply names its pool user by Autocab id, and only a login tells us that id.
-    await env.DB.prepare(`INSERT INTO chat_bots (username, lastUsed, reused, userId) VALUES (?, 0, 0, ?)
+    await env.DB.prepare(`INSERT INTO chat_bots (username, lastUsed, userId) VALUES (?, 0, ?)
       ON CONFLICT(username) DO UPDATE SET userId = excluded.userId`)
       .bind(chatUser, ghostUserId(session.token)).run();
   }
@@ -1146,44 +1141,63 @@ async function sendOperatorMessage(env, message, recipients, chatUser) {
 
    The pool is small, so its users are reused, and then a reply to one
    could be answering a message it sent for an earlier passenger: an
-   old popup still on screen looks the same to us as a new one. No wait
-   before reuse rules that out. So every message leads with its
-   conversation's code ("#412 ..."), and handleAutocabChat delivers:
-     - a reply that starts with a code, to that code's conversation,
-       however late it is and whichever pool user it was sent to;
-     - a reply with no code, only while its pool user has never spoken
-       for any other conversation (chat_bots.reused = 0);
-     - anything else, to nobody: see reportUnrouted().
+   old popup still on screen looks the same to us as a new one.
+   Operators only ever click Reply, so nothing in the reply can tell
+   the two apart. Instead a pool user is not given to a new passenger
+   until its last one's booking is finished in Autocab and it has been
+   quiet for an hour (claimChatBot): the only popups left from before
+   are about a completed job, which nobody answers.
+   ponytail: that makes a wrong delivery very unlikely, not impossible
+   (someone answering a finished job's popup an hour on reaches the
+   account's new passenger). Certainty would need the reply to name its
+   conversation, which is typing the operators will not do.
 ============================================================ */
 const CHAT_BOT_IDLE_MS = 60 * 60 * 1000;
 
 const chatPool = env => (env.AUTOCAB_CHAT_USERS || '').split(',').map(name => name.trim()).filter(Boolean);
 
 // The pool user for this conversation: the one it already has, else one never
-// used, else the one quiet longest if that is over an hour. Null when all
-// are busy. One UPDATE, so two conversations cannot take the same user, and
-// the same UPDATE marks a user reused the moment it is given a second
-// conversation: from then on a reply to it needs its code.
+// used, else the one quiet longest whose last passenger is done with (quiet
+// over an hour, and the booking finished). Null when all are busy. Each claim
+// is one UPDATE, so two conversations cannot take the same user.
 async function claimChatBot(env, convKey) {
   const pool = chatPool(env);
   if (!pool.length) return null;
   const now = Date.now();
   await env.DB.prepare(
-    `INSERT OR IGNORE INTO chat_bots (username, lastUsed, reused) VALUES ${pool.map(() => '(?, 0, 0)').join(', ')}`
+    `INSERT OR IGNORE INTO chat_bots (username, lastUsed) VALUES ${pool.map(() => '(?, 0)').join(', ')}`
   ).bind(...pool).run();
-  const bot = await env.DB.prepare(
+  const names = pool.map((_, i) => `?${i + 3}`).join(', ');
+  const mine = await env.DB.prepare(
     `UPDATE chat_bots SET
        assignedAt = CASE WHEN convKey IS ?1 THEN assignedAt ELSE ?2 END,
-       reused = CASE WHEN convKey IS NULL OR convKey IS ?1 THEN reused ELSE 1 END,
        convKey = ?1, lastUsed = ?2
      WHERE username = (
        SELECT username FROM chat_bots
-       WHERE username IN (${pool.map((_, i) => `?${i + 4}`).join(', ')})
-         AND (convKey IS ?1 OR convKey IS NULL OR lastUsed < ?3)
-       ORDER BY (convKey IS ?1) DESC, lastUsed LIMIT 1)
+       WHERE username IN (${names}) AND (convKey IS ?1 OR convKey IS NULL)
+       ORDER BY (convKey IS ?1) DESC LIMIT 1)
      RETURNING username`
-  ).bind(convKey, now, now - CHAT_BOT_IDLE_MS, ...pool).first();
-  return bot ? bot.username : null;
+  ).bind(convKey, now, ...pool).first();
+  if (mine) return mine.username;
+
+  // Nobody free: take over from a passenger who is done with. The UPDATE
+  // names the conversation it expects to replace, so a user that came back
+  // to life, or was taken meanwhile, is left alone.
+  const { results: idle } = await env.DB.prepare(
+    `SELECT username, convKey FROM chat_bots
+     WHERE username IN (${pool.map(() => '?').join(', ')}) AND lastUsed < ? ORDER BY lastUsed`
+  ).bind(...pool, now - CHAT_BOT_IDLE_MS).all();
+  for (const candidate of idle) {
+    // A guest has no booking to finish: the quiet hour is all there is.
+    const bookingId = candidate.convKey.match(/^booking:(\d{8})/)?.[1];
+    if (bookingId && ![404, 410].includes((await checkBooking(env, null, bookingId)).code)) continue;
+    const taken = await env.DB.prepare(
+      `UPDATE chat_bots SET convKey = ?1, assignedAt = ?2, lastUsed = ?2
+       WHERE username = ?3 AND convKey = ?4 AND lastUsed < ?5 RETURNING username`
+    ).bind(convKey, now, candidate.username, candidate.convKey, now - CHAT_BOT_IDLE_MS).first();
+    if (taken) return taken.username;
+  }
+  return null;
 }
 
 // The pool's Autocab user ids, which is how a reply names its recipient.
@@ -1232,38 +1246,23 @@ async function handleAutocabChat(request, env, cors) {
     }
     const text = m.message.trim();
     const now = Date.now();
-    // Either way it is stored only when its sender is someone that
-    // conversation was sent to (chat_audience), and the unique index on
+    // Stored in the conversation its pool user holds, and only when its sender
+    // is someone that conversation was sent to (chat_audience). Not when it was
+    // sent before the user was given that conversation (an old reply found in
+    // history; a minute's grace for the two clocks). The unique index on
     // autocabId makes a repeat a no-op, so the listener may send the same reply
     // again and again.
     const insert = `INSERT OR IGNORE INTO messages (threadId, source, fromUser, text, timestamp, autocabId, senderId)`;
-    const coded = text.match(/^#\s?(\d{1,9})\b[\s:,.-]*(.*)$/s);
-    const body = coded ? coded[2].trim() : text;
-    let stored = null;
-    if (coded && body) {
-      // "#412 Two minutes": conversation 412's, whichever pool user it was sent to.
-      stored = await env.DB.prepare(
-        `${insert} SELECT t.threadId, 'op', 'operator', ?, ?, ?, ?
-         FROM chat_refs r JOIN threads t ON t.convKey = r.convKey
-         JOIN chat_audience a ON a.convKey = r.convKey AND a.userId = ?
-         WHERE r.ref = ? AND EXISTS (SELECT 1 FROM chat_bots WHERE userId = ?)
-         RETURNING threadId`
-      ).bind(body, now, m.id, m.senderId, m.senderId, Number(coded[1]), m.recipientId).first();
-    } else if (!coded) {
-      // No code: the conversation its pool user holds, while that is the only
-      // one the user has ever held. Nor a message from before it held it (a
-      // stray one found in history; a minute's grace for the two clocks).
-      stored = await env.DB.prepare(
-        `${insert} SELECT t.threadId, 'op', 'operator', ?, ?, ?, ?
-         FROM chat_bots b JOIN threads t ON t.convKey = b.convKey
-         JOIN chat_audience a ON a.convKey = b.convKey AND a.userId = ?
-         WHERE b.userId = ? AND b.reused = 0 AND b.assignedAt <= ?
-         RETURNING threadId`
-      ).bind(body, now, m.id, m.senderId, m.senderId, m.recipientId, sent + 60000).first();
-    }
+    const stored = await env.DB.prepare(
+      `${insert} SELECT t.threadId, 'op', 'operator', ?, ?, ?, ?
+       FROM chat_bots b JOIN threads t ON t.convKey = b.convKey
+       JOIN chat_audience a ON a.convKey = b.convKey AND a.userId = ?
+       WHERE b.userId = ? AND b.assignedAt <= ?
+       RETURNING threadId`
+    ).bind(text, now, m.id, m.senderId, m.senderId, m.recipientId, sent + 60000).first();
     if (stored) {
       // Show it in the Telegram topic too, so nobody there answers a second time.
-      await sendMessageToTopic(env, stored.threadId, `↩️ Autocab reply: ${body}`)
+      await sendMessageToTopic(env, stored.threadId, `↩️ Autocab reply: ${text}`)
         .catch(error => console.error('Telegram copy of Autocab reply failed:', error));
     } else {
       // A reply to a pool user that reached nobody is kept under thread 0,
@@ -1284,8 +1283,9 @@ async function handleAutocabChat(request, env, cors) {
   }
 }
 
-// An Autocab reply that could not be tied to one passenger for certain was
-// shown to none. Say so where people will see it: in Telegram, in the topic of
+// An Autocab reply that belongs to no open chat (written before its pool user
+// moved on, or by someone the passenger's messages never went to) was shown to
+// nobody. Say so where people will see it: in Telegram, in the topic of
 // the conversation its pool user holds now (the likeliest one; an operator can
 // retype it there) or else the group itself, and, unless the reply is an old
 // one found in history, in Autocab to whoever wrote it.
@@ -1295,7 +1295,7 @@ async function reportUnrouted(env, m, text, recent) {
   ).bind(m.recipientId).first();
   const who = await env.DB.prepare('SELECT username FROM chat_audience WHERE userId = ? LIMIT 1').bind(m.senderId).first();
   const flag = `⚠️ Autocab reply from ${who?.username || 'an operator'} was NOT shown to any passenger ` +
-    `(it did not start with a passenger's # code):\n${text}`;
+    `(it answers a chat that is no longer open):\n${text}`;
   const general = () => sendTelegram(env, flag);
   await (likely
     ? sendMessageToTopic(env, likely.threadId, `${flag}\n\nIf it was for this passenger, send it here.`).catch(general)
@@ -1303,8 +1303,8 @@ async function reportUnrouted(env, m, text, recent) {
   ).catch(error => console.error('Telegram notice of an unrouted Autocab reply failed:', error));
   if (recent && env.AUTOCAB_USERNAME) {
     await sendOperatorMessage(env,
-      '⚠️ Your last reply was NOT sent to the passenger. Reply again and start with the # code ' +
-      'from the passenger\'s message, for example: #412 On his way', [{ id: m.senderId }]
+      '⚠️ Your last reply was NOT sent: that passenger\'s chat is no longer open here. ' +
+      'If it still matters, answer in their Telegram topic.', [{ id: m.senderId }]
     ).catch(error => console.error('Autocab notice of an unrouted reply failed:', error));
   }
 }

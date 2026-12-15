@@ -25,11 +25,12 @@ async function setup(t, pool) {
       return { bind, ...bind() }; // D1 also runs a statement that was never bound
     } }
   };
-  const autocab = [], telegram = [];
+  const autocab = [], telegram = [], finished = new Set();
   let topics = 9000;
   // Stands in for Telegram and Autocab: nothing here can reach either.
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    if (url.includes('/booking/v1/booking/')) return Response.json({}); // every booking here is live
+    // Every booking here is live, until a test says it has finished.
+    if (url.includes('/booking/v1/booking/')) return Response.json(finished.has(url.slice(-8)) ? { archivedBooking: {} } : {});
     if (url.includes('api.telegram.org')) {
       if (url.endsWith('/createForumTopic')) return Response.json({ ok: true, result: { message_thread_id: ++topics } });
       telegram.push(JSON.parse(options.body).text);
@@ -71,7 +72,7 @@ async function setup(t, pool) {
   };
   // What the listener does each time it connects: it names its own Autocab user.
   assert.equal((await call('/api/autocab/bots?listener=listener')).status, 200);
-  return { env, db, autocab, telegram, call, send, history, reply };
+  return { env, db, autocab, telegram, finished, call, send, history, reply };
 }
 
 test('each conversation has its own pool user, and an Autocab reply reaches that passenger once', async t => {
@@ -80,20 +81,19 @@ test('each conversation has its own pool user, and an Autocab reply reaches that
   await send('18777900', 'Where is my driver?');
   await send('18777901', 'I am at T2');
   await send('18777900', 'Hello?');
-  // Each leads with its conversation's code. Only Amjid gets them: Ilyas has operator
-  // messages switched off, and the worker's, listener's and pool users are not operators.
+  // Only Amjid gets them: Ilyas has operator messages switched off, and the
+  // worker's, listener's and pool users are not operators.
   assert.deepEqual(autocab, [
-    { from: 401, message: '#1 💬 BK 18777900 · T2: Where is my driver?', recipientIds: [360] },
-    { from: 402, message: '#2 💬 BK 18777901 · T2: I am at T2', recipientIds: [360] },
-    { from: 401, message: '#1 💬 BK 18777900 · T2: Hello?', recipientIds: [360] }
+    { from: 401, message: '💬 BK 18777900 · T2: Where is my driver?', recipientIds: [360] },
+    { from: 402, message: '💬 BK 18777901 · T2: I am at T2', recipientIds: [360] },
+    { from: 401, message: '💬 BK 18777900 · T2: Hello?', recipientIds: [360] }
   ]);
 
   // Both pool users are busy: the third passenger is an alert from the worker's own user.
   await send('18777902', 'Anyone there?');
   assert.deepEqual(autocab[3], { from: 300, message: '💬 BK 18777902 · T2: Anyone there? (reply in Telegram)', recipientIds: [360] });
 
-  // The operator clicks Reply on the second passenger's message. chat2 has only
-  // ever spoken for that passenger, so the reply needs no code.
+  // The operator clicks Reply on the second passenger's message.
   assert.equal(await reply({ id: 70, recipientId: 402, message: 'Two minutes' }), true);
   assert.deepEqual(await history('18777901'), ['I am at T2', 'Two minutes']);
   assert.deepEqual(await history('18777900'), ['Where is my driver?', 'Hello?']);
@@ -107,17 +107,11 @@ test('each conversation has its own pool user, and an Autocab reply reaches that
   assert.deepEqual(await (await call('/api/autocab/reply', { id: 70, senderId: 360, recipientId: 402, message: 'Two minutes', sentTime: new Date().toISOString() })).json(),
     { id: 70, stored: false });
 
-  // Only someone the passenger's messages went to can answer them, code or no code.
+  // Only someone the passenger's messages went to can answer them.
   assert.equal(await reply({ id: 74, recipientId: 402, senderId: 361, message: 'From someone who never saw it' }), false);
-  assert.equal(await reply({ id: 77, recipientId: 402, senderId: 361, message: '#2 With the code, even' }), false);
   assert.equal(await reply({ id: 75, recipientId: 402, message: 'No sender' , senderId: undefined }), 400);
   assert.deepEqual(await history('18777901'), ['I am at T2', 'Two minutes']);
 
-  // A code decides, whichever pool user the reply was sent to, and is not shown to the passenger.
-  assert.equal(await reply({ id: 78, recipientId: 402, message: '#1 Driver is outside' }), true);
-  assert.equal(await reply({ id: 79, recipientId: 401, message: '# 2: He has your name on a board' }), true);
-  assert.deepEqual(await history('18777900'), ['Where is my driver?', 'Hello?', 'Driver is outside']);
-  assert.deepEqual(await history('18777901'), ['I am at T2', 'Two minutes', 'He has your name on a board']);
 
   assert.equal(await reply({ id: 71, recipientId: 999, message: 'Not to a pool user' }), false);
   assert.equal(await reply({ id: 72, recipientId: 402 }), 400);
@@ -135,54 +129,49 @@ test('each conversation has its own pool user, and an Autocab reply reaches that
   assert.equal((await call('/api/operators/online', null, 'admin')).status, 200);
 });
 
-test('once a pool user has moved to another passenger, only a reply with a code reaches anyone', async t => {
-  const { db, autocab, telegram, send, history, reply } = await setup(t, 'chat1');
+test('a pool user moves on only when its passenger is done with, and plain Reply then reaches the new one', async t => {
+  const { db, autocab, telegram, finished, send, history, reply } = await setup(t, 'chat1');
   const hoursAgo = hours => new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+  const quietForAnHour = () => db.exec(`UPDATE chat_bots SET lastUsed = lastUsed - ${90 * 60 * 1000}`);
   const flags = () => telegram.filter(text => text.includes('NOT shown to any passenger'));
-  const notes = () => autocab.filter(m => m.from === 300 && m.message.includes('NOT sent to the passenger'));
+  const notes = () => autocab.filter(m => m.from === 300 && m.message.includes('NOT sent'));
 
-  await send('18777900', 'First passenger');
-  await send('18777901', 'Second passenger');
-  assert.deepEqual(autocab.map(m => m.from), [401, 300]); // chat1 is still busy with the first
-  assert.equal(await reply({ id: 79, recipientId: 401, message: 'Straight away' }), true); // not yet reused
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
 
-  db.exec(`UPDATE chat_bots SET lastUsed = lastUsed - ${90 * 60 * 1000}`);
-  await send('18777901', 'Still here');
-  assert.deepEqual({ from: autocab[2].from, message: autocab[2].message }, { from: 401, message: '#2 💬 BK 18777901 · T2: Still here' });
+  await send('18777910', 'First passenger');
+  await send('18777911', 'Second passenger');
+  assert.deepEqual(autocab.map(m => m.from), [401, 300]); // chat1 is busy with the first
+  assert.equal(await reply({ id: 79, recipientId: 401, message: 'Straight away' }), true);
 
-  // chat1 now speaks for the second passenger. A reply with no code could be answering either
-  // one's popup, whenever it was written: it reaches neither.
-  assert.equal(await reply({ id: 80, recipientId: 401, message: 'Written before chat1 moved on', sentTime: hoursAgo(1) }), false);
-  assert.equal(await reply({ id: 81, recipientId: 401, message: 'Written just now' }), false);
-  assert.deepEqual(await history('18777900'), ['First passenger', 'Straight away']);
-  assert.deepEqual(await history('18777901'), ['Second passenger', 'Still here']);
+  // Quiet for an hour is not enough while the first passenger's job is still live:
+  // a reply to chat1 could still be meant for them.
+  quietForAnHour();
+  await send('18777911', 'Still here');
+  assert.equal(autocab.at(-1).from, 300);
+  assert.equal(await reply({ id: 80, recipientId: 401, message: 'Driver is outside' }), true);
+  assert.deepEqual(await history('18777910'), ['First passenger', 'Straight away', 'Driver is outside']);
 
-  // Both are flagged in Telegram, by name. Only the fresh one is worth telling its writer about in Autocab.
-  assert.equal(flags().length, 2);
-  assert.match(flags()[1], /from Amjid .*\nWritten just now/s);
-  assert.deepEqual(notes().map(m => m.recipientIds), [[360]]);
+  // The first job is completed in Autocab, and an hour passes: chat1 moves to the second passenger.
+  finished.add('18777910');
+  quietForAnHour();
+  t.mock.timers.tick(3 * 60 * 1000); // the worker remembers a booking's status for two minutes
+  await send('18777911', 'Hello?');
+  assert.deepEqual({ from: autocab.at(-1).from, message: autocab.at(-1).message }, { from: 401, message: '💬 BK 18777911 · T2: Hello?' });
 
-  // With its code each reply reaches its own passenger, the late one to the first passenger included.
-  assert.equal(await reply({ id: 82, recipientId: 401, message: '#2 For the second passenger' }), true);
-  assert.equal(await reply({ id: 83, recipientId: 401, message: '#1 Sorry for the wait' }), true);
-  assert.deepEqual(await history('18777900'), ['First passenger', 'Straight away', 'Sorry for the wait']);
-  assert.deepEqual(await history('18777901'), ['Second passenger', 'Still here', 'For the second passenger']);
+  // Just Reply, no code: it reaches the passenger chat1 speaks for now.
+  assert.equal(await reply({ id: 81, recipientId: 401, message: 'Two minutes' }), true);
+  assert.deepEqual(await history('18777911'), ['Second passenger', 'Still here', 'Hello?', 'Two minutes']);
 
-  // A code nobody has, or a code and nothing else, is no reply either.
-  assert.equal(await reply({ id: 84, recipientId: 401, message: '#99 Hello' }), false);
-  assert.equal(await reply({ id: 85, recipientId: 401, message: '#2' }), false);
-  assert.equal(flags().length, 4);
+  // A reply written before chat1 moved on, found in history only now, reaches nobody. It is
+  // flagged in Telegram by name; it is too old to be worth telling its writer about in Autocab.
+  assert.equal(await reply({ id: 82, recipientId: 401, message: 'For the first passenger', sentTime: hoursAgo(1) }), false);
+  assert.match(flags()[0], /from Amjid .*\nFor the first passenger/s);
+  assert.equal(notes().length, 0);
 
-  // The listener sends everything again whenever it reconnects: nothing is flagged or delivered twice,
-  // and a reply once refused stays refused even after chat1 returns to the first passenger.
-  db.exec(`UPDATE chat_bots SET lastUsed = lastUsed - ${90 * 60 * 1000}`);
-  await send('18777900', 'Back again');
-  for (const id of [80, 81, 82, 83, 84, 85]) assert.equal(await reply({ id, recipientId: 401, message: 'Written just now' }), false);
-  assert.equal(await reply({ id: 86, recipientId: 401, message: 'Still no code' }), false);
-  assert.equal(flags().length, 5);
-  assert.equal(notes().length, 4);
-  assert.deepEqual(await history('18777900'), ['First passenger', 'Straight away', 'Sorry for the wait', 'Back again']);
-  assert.deepEqual(await history('18777901'), ['Second passenger', 'Still here', 'For the second passenger']);
+  // The listener sends everything again whenever it reconnects: nothing is delivered or flagged twice.
+  for (const id of [79, 80, 81, 82]) assert.equal(await reply({ id, recipientId: 401, message: 'Again' }), false);
+  assert.equal(flags().length, 1);
+  assert.deepEqual(await history('18777911'), ['Second passenger', 'Still here', 'Hello?', 'Two minutes']);
 });
 
 test('without a chat pool the alert is the old one', async t => {

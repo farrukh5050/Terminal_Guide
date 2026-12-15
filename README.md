@@ -91,30 +91,31 @@ cannot read the real passenger's chat.
 ## Replying from Autocab
 
 An Autocab reply names only the user it is sent to, not the message it
-answers. So each conversation borrows its own Autocab user from a small pool,
-and every message carries the conversation's code:
+answers. So each conversation borrows its own Autocab user from a small pool:
 
 1. A passenger sends a chat message. It goes to the Telegram topic as always,
    and to every signed-in operator in Autocab **from a pool user**:
-   `#412 💬 BK 18777900 · T2: Where is my driver?`
-2. An operator clicks **Reply** and starts with the code: `#412 Two minutes`.
-3. `autocab-listener.mjs` sees it and posts it to the Worker, which puts
-   `Two minutes` in conversation 412. The passenger's page shows it within
-   about 3 seconds, and the Telegram topic gets a copy (`↩️ Autocab reply: …`).
+   `💬 BK 18777900 · T2: Where is my driver?`
+2. An operator clicks **Reply** and types the answer. Nothing else.
+3. `autocab-listener.mjs` sees it and posts it to the Worker, which puts it in
+   that pool user's conversation. The passenger's page shows it within about
+   3 seconds, and the Telegram topic gets a copy (`↩️ Autocab reply: …`).
 
-Why the code: the pool is small, so its users are reused (one that has been
-quiet for an hour goes to the next passenger). A reply to a reused user could
-be answering an old popup from its previous passenger, and no waiting time
-rules that out. So:
+A conversation keeps its pool user. The user moves to another passenger only
+when its last one is done with: the booking is completed or cancelled in
+Autocab **and** the chat has been quiet for an hour (a guest chat: quiet for
+an hour). Until then a new passenger's message goes out from the Worker's own
+user, ending `(reply in Telegram)`. If that happens often, add pool users.
 
-- A reply that **starts with a code** goes to that conversation, however late
-  it is and whichever pool user it was sent to.
-- A reply **with no code** is delivered only while its pool user has never
-  spoken for any other passenger. In practice that is each pool user's first
-  conversation, so operators should always type the code.
-- **Anything else reaches no passenger.** It is flagged in Telegram (in the
-  topic of the pool user's current passenger, where it can be retyped) and the
-  operator gets an Autocab message asking for the code.
+**Known limit, accepted:** a reply cannot say which message it answers, so if
+an operator replies to an old popup from a job that finished over an hour ago,
+after its pool user has moved on, the new passenger gets that reply. Only
+making operators type a code would rule it out, and that was judged too much
+to ask of them.
+
+A reply that belongs to no open chat (written before the pool user moved on,
+or by someone the passenger's messages never went to) reaches no passenger:
+it is flagged in Telegram and the operator gets an Autocab note.
 
 Who gets the messages: everyone signed in to Autocab with operator messages
 switched on, except the programs — the pool users, the Worker's own user and

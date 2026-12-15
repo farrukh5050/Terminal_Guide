@@ -22,16 +22,10 @@ CREATE TABLE IF NOT EXISTS chat_bots (
   userId     INTEGER,          -- its Autocab id, learned when it first logs in
   convKey    TEXT,             -- the conversation it speaks for now
   assignedAt INTEGER,          -- when it was given that conversation (ms)
-  lastUsed   INTEGER NOT NULL, -- when a passenger message last went out from it (ms)
-  reused     INTEGER NOT NULL DEFAULT 0 -- 1 once it has spoken for a second conversation:
-                               -- a reply to it then counts only if it starts with a code
+  lastUsed   INTEGER NOT NULL  -- when a passenger message last went out from it (ms)
 );
-
--- Each conversation's code, the "#412" its Autocab messages start with. Never reused.
-CREATE TABLE IF NOT EXISTS chat_refs (
-  ref     INTEGER PRIMARY KEY AUTOINCREMENT,
-  convKey TEXT NOT NULL UNIQUE
-);
+-- (The live database also has chat_bots.reused and a chat_refs table, from a
+-- day when replies needed a typed code. Nothing reads them now.)
 
 -- Who each conversation's Autocab messages were sent to: only they may answer it.
 CREATE TABLE IF NOT EXISTS chat_audience (
