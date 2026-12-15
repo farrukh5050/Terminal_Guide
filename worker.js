@@ -845,10 +845,12 @@ const GHOST_SESSION_KEY = 'ghost:session';
 const GHOST_COMPANY_ID = '3162';
 
 // The worker's own Autocab user, or a chat pool user: each has its own session.
+// The session is stored under its username, so changing AUTOCAB_USERNAME
+// signs in as the new user at once instead of reusing the old user's token.
 function ghostAccount(env, chatUser) {
-  return chatUser
-    ? { username: chatUser, password: env.AUTOCAB_CHAT_PASSWORD, key: `${GHOST_SESSION_KEY}:${chatUser}` }
-    : { username: env.AUTOCAB_USERNAME, password: env.AUTOCAB_PASSWORD, key: GHOST_SESSION_KEY };
+  const username = chatUser || env.AUTOCAB_USERNAME;
+  const password = chatUser ? env.AUTOCAB_CHAT_PASSWORD : env.AUTOCAB_PASSWORD;
+  return { username, password, key: `${GHOST_SESSION_KEY}:${username}` };
 }
 
 // A logged-in user's own id: the `aud` claim of the token.
@@ -965,12 +967,12 @@ async function messageOperators(env, message, usernames, chatUser) {
    conversation. autocab-listener.mjs holds the socket the replies
    arrive on (a Worker cannot) and posts each one here.
 ============================================================ */
-const CHAT_BOT_IDLE_MS = 2 * 60 * 60 * 1000;
+const CHAT_BOT_IDLE_MS = 60 * 60 * 1000;
 
 const chatPool = env => (env.AUTOCAB_CHAT_USERS || '').split(',').map(name => name.trim()).filter(Boolean);
 
 // The pool user for this conversation: the one it already has, else one never
-// used, else the one quiet longest if that is over two hours. Null when all
+// used, else the one quiet longest if that is over an hour. Null when all
 // are busy. One UPDATE, so two conversations cannot take the same user.
 // ponytail: an operator answering a reused user's OLD message reaches its new
 // passenger. A bigger pool or a longer CHAT_BOT_IDLE_MS makes that rarer.

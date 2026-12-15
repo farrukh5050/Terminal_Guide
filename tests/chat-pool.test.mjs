@@ -98,7 +98,7 @@ test('each conversation has its own pool user, and an Autocab reply reaches that
   assert.deepEqual((await (await call('/api/autocab/bots')).json()).userIds.sort(), [401, 402]);
 });
 
-test('a pool user quiet for two hours moves to the next passenger, and an old reply does not follow it', async t => {
+test('a pool user quiet for an hour moves to the next passenger, and an old reply does not follow it', async t => {
   const { db, autocab, send, history, reply } = setup(t, 'chat1');
   const hoursAgo = hours => new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
 
@@ -106,7 +106,7 @@ test('a pool user quiet for two hours moves to the next passenger, and an old re
   await send('18777901', 'Second passenger');
   assert.deepEqual(autocab.map(m => m.from), [401, 300]); // chat1 is still busy with the first
 
-  db.exec(`UPDATE chat_bots SET lastUsed = lastUsed - ${3 * 60 * 60 * 1000}`);
+  db.exec(`UPDATE chat_bots SET lastUsed = lastUsed - ${90 * 60 * 1000}`);
   await send('18777901', 'Still here');
   assert.equal(autocab[2].from, 401);
 

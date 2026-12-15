@@ -37,6 +37,22 @@ function setup(t) {
   return { env, state, get };
 }
 
+test('a changed AUTOCAB_USERNAME signs in afresh, not with the old user\'s session', async t => {
+  const { env, get } = setup(t);
+  const logins = [];
+  globalThis.fetch.mock.mockImplementation(async (url, options) => {
+    if (!url.endsWith('/login/authenticate')) return Response.json([]);
+    logins.push(options.headers.username);
+    return Response.json({ token: 'tok-1', url: 'https://ghost.test:29003/' });
+  });
+
+  await get();
+  await get();
+  env.AUTOCAB_USERNAME = 'other';
+  await get();
+  assert.deepEqual(logins, ['bot', 'other']);
+});
+
 test('operators lookup is closed without the admin key', async t => {
   const { env, state, get } = setup(t);
   assert.equal((await get(null)).status, 403);
@@ -173,7 +189,7 @@ test('a passenger chat message also alerts signed-in operators, and survives Aut
   }]);
 
   autocabUp = false;
-  db.exec("DELETE FROM settings WHERE key = 'ghost:session'"); // force a login, which now fails
+  db.exec("DELETE FROM settings WHERE key LIKE 'ghost:session%'"); // force a login, which now fails
   t.mock.method(console, 'error', () => {});
   assert.equal((await send('Hello?')).status, 200);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM messages').get().n, 2);

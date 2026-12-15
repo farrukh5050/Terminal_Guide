@@ -75,7 +75,7 @@ answers. So each conversation borrows its own Autocab user from a small pool:
    3 seconds, and the Telegram topic gets a copy (`↩️ Autocab reply: …`).
 
 A conversation keeps its pool user. When all are taken, the one quiet longest
-is handed to the next passenger, provided it has been quiet for two hours;
+is handed to the next passenger, provided it has been quiet for an hour;
 otherwise the message goes out as before, ending `(reply in Telegram)`.
 
 Setup:
@@ -111,7 +111,7 @@ Limits worth knowing:
 
 - If an operator replies to an **old** popup after its pool user has moved to
   another passenger, the new passenger gets that reply. A bigger pool makes
-  this rarer; `CHAT_BOT_IDLE_MS` in `worker.js` sets the two hours.
+  this rarer; `CHAT_BOT_IDLE_MS` in `worker.js` sets the hour.
 - The listener keeps nothing on disk. Each time it connects it re-reads the
   last two days of Autocab's message history, so replies sent while it was
   down still arrive. That history read is untested for pool users: after
