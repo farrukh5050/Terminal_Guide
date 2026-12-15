@@ -28,11 +28,13 @@ test('a deleted Telegram topic is replaced instead of failing every later dispat
       }
     },
     TELEGRAM_BOT_TOKEN: 'test-token',
-    CHAT_ID: 'test-chat'
+    CHAT_ID: 'test-chat',
+    AUTOCAB_KEY: 'key'
   };
 
   const sends = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.includes('/booking/v1/booking/')) return Response.json({}); // a live booking
     const body = JSON.parse(options.body);
     if (url.endsWith('/createForumTopic')) {
       return Response.json({ ok: true, result: { message_thread_id: 9001 } });

@@ -15,7 +15,8 @@ chat that operators answer from Telegram or with Autocab's own Reply button.
 | `public/photos/` | Landmark photos for each terminal's steps |
 | `worker.js` | **Backend** — Cloudflare Worker: Autocab, Telegram, D1 |
 | `autocab-listener.mjs` | Small Node program that passes Autocab replies to the Worker |
-| `schemas.sql` | D1 tables (`threads`, `messages`, `settings`, `chat_bots`) |
+| `schemas.sql` | D1 tables: chat (`threads`, `messages`), the Autocab pool (`chat_bots`, `chat_refs`, `chat_audience`), `rate_limits`, `settings` |
+| `migration-2026-12-15.sql` | Columns an existing database needs before this version |
 | `tests/` | `node --test` suites, no framework |
 
 ## Architecture
@@ -61,22 +62,67 @@ passenger's browser within about 3 seconds.
 Passengers without a booking (or who open chat from the footer) get a guest
 conversation keyed to a localStorage ID, so their thread survives a reload.
 
+## Access and privacy
+
+The passenger types an 8-digit booking ID and nothing else: no account,
+password or code.
+
+- **Every request is checked, not just the first.** Chat, arrival, dispatch and
+  callback requests that carry a booking ID are refused unless Autocab says the
+  booking exists and is not archived (404 / 410). The answer is remembered for
+  two minutes, so the 3-second chat poll does not call Autocab.
+- **A chat belongs to one browser.** Each browser makes a random ID
+  (`crypto.getRandomValues`, kept in localStorage) and sends it with the booking
+  ID. The conversation is keyed on both, so the same booking ID typed into
+  another browser gets an empty chat and its own Telegram topic, never the
+  existing one. Clearing site data, or switching phone, also starts a new chat.
+- **Rate limits** (D1 table `rate_limits`, `LIMITS` in `worker.js`): 20 wrong or
+  finished booking IDs per address in 10 minutes; 20 chat messages per
+  conversation in 5 minutes; 120 messages and notices per address in 10
+  minutes; 5 callback requests per address in 10 minutes. The same arrival or
+  dispatch notice reaches the office at most 3 times in 10 minutes, and later
+  repeats still succeed for the passenger.
+
+**Known limit, accepted:** a booking ID does not prove who is holding the
+phone. Anyone who knows or guesses a live booking ID can see that booking's
+driver, vehicle and tracking link, and send the office messages about it. They
+cannot read the real passenger's chat.
+
 ## Replying from Autocab
 
 An Autocab reply names only the user it is sent to, not the message it
-answers. So each conversation borrows its own Autocab user from a small pool:
+answers. So each conversation borrows its own Autocab user from a small pool,
+and every message carries the conversation's code:
 
 1. A passenger sends a chat message. It goes to the Telegram topic as always,
    and to every signed-in operator in Autocab **from a pool user**:
-   `💬 BK 18777900 · T2: Where is my driver?`
-2. An operator clicks **Reply**. Autocab addresses the reply to that pool user.
-3. `autocab-listener.mjs` sees it and posts it to the Worker, which puts it in
-   that pool user's conversation. The passenger's page shows it within about
-   3 seconds, and the Telegram topic gets a copy (`↩️ Autocab reply: …`).
+   `#412 💬 BK 18777900 · T2: Where is my driver?`
+2. An operator clicks **Reply** and starts with the code: `#412 Two minutes`.
+3. `autocab-listener.mjs` sees it and posts it to the Worker, which puts
+   `Two minutes` in conversation 412. The passenger's page shows it within
+   about 3 seconds, and the Telegram topic gets a copy (`↩️ Autocab reply: …`).
 
-A conversation keeps its pool user. When all are taken, the one quiet longest
-is handed to the next passenger, provided it has been quiet for an hour;
-otherwise the message goes out as before, ending `(reply in Telegram)`.
+Why the code: the pool is small, so its users are reused (one that has been
+quiet for an hour goes to the next passenger). A reply to a reused user could
+be answering an old popup from its previous passenger, and no waiting time
+rules that out. So:
+
+- A reply that **starts with a code** goes to that conversation, however late
+  it is and whichever pool user it was sent to.
+- A reply **with no code** is delivered only while its pool user has never
+  spoken for any other passenger. In practice that is each pool user's first
+  conversation, so operators should always type the code.
+- **Anything else reaches no passenger.** It is flagged in Telegram (in the
+  topic of the pool user's current passenger, where it can be retyped) and the
+  operator gets an Autocab message asking for the code.
+
+Who gets the messages: everyone signed in to Autocab with operator messages
+switched on, except the programs — the pool users, the Worker's own user and
+the listener's user. There is no list of operators to maintain. A reply counts
+only from someone the passenger's messages were sent to.
+
+When all pool users are busy the message goes out from the Worker's own user,
+ending `(reply in Telegram)`.
 
 Setup:
 
@@ -90,33 +136,32 @@ Setup:
    npx wrangler secret put AUTOCAB_CHAT_PASSWORD
    ```
 
-3. A database from before this feature needs one new column, once, then the
-   schema again for the new table and index. Neither touches existing rows:
-
-   ```bash
-   npx wrangler d1 execute chat-db --remote --command "ALTER TABLE messages ADD COLUMN autocabId INTEGER"
-   npx wrangler d1 execute chat-db --remote --file=schemas.sql
-   ```
-
-4. `npx wrangler deploy`
-5. On a machine that stays on (Node 22+), create `.env.listener` with
-   `AUTOCAB_USERNAME`, `AUTOCAB_PASSWORD` (any Autocab user), `WORKER_URL`
-   (`https://api-manair.bshire.co.uk`) and `ADMIN_KEY`, then run **one** copy:
+3. Run **one** copy of the listener (Node 22+). It needs `AUTOCAB_USERNAME`,
+   `AUTOCAB_PASSWORD`, `WORKER_URL` (`https://api-manair.bshire.co.uk`) and
+   `LISTENER_KEY`. Production runs it on Railway from the `Dockerfile`
+   (`railway up --service listener`); locally, put those in `.env.listener`:
 
    ```bash
    node --env-file=.env.listener autocab-listener.mjs
    ```
 
+   `AUTOCAB_USERNAME` for the Worker and for the listener must be users no
+   person works as (one user can serve both): they are left out of alerts.
+
+`LISTENER_KEY` is optional but better: a key that opens only the two listener
+routes, so the listener's machine does not hold `ADMIN_KEY`. Until it is set on
+the Worker, the listener's `ADMIN_KEY` keeps working. To switch, set the same
+value in both places (`npx wrangler secret put LISTENER_KEY`, and the
+listener's `LISTENER_KEY` variable), Worker first.
+
 Limits worth knowing:
 
-- If an operator replies to an **old** popup after its pool user has moved to
-  another passenger, the new passenger gets that reply. A bigger pool makes
-  this rarer; `CHAT_BOT_IDLE_MS` in `worker.js` sets the hour.
 - The listener keeps nothing on disk. Each time it connects it re-reads the
   last two days of Autocab's message history, so replies sent while it was
-  down still arrive. That history read is untested for pool users: after
-  setup, stop the listener, reply to a chat in Autocab, start it again, and
-  check the reply reaches the passenger.
+  down still arrive; a failed read or a failed post is retried a few times
+  (2, 5 and 15 seconds apart) before it reconnects. That history read is
+  untested for pool users: after setup, stop the listener, reply to a chat in
+  Autocab, start it again, and check the reply reaches the passenger.
 - These Autocab endpoints are undocumented and can change. When they fail,
   chat carries on through Telegram.
 - A reply typed in Telegram does not show in Autocab.
@@ -132,7 +177,9 @@ frontend targets `localhost:8787` automatically when the page is on
 localhost.
 
 Local dev needs `.dev.vars` (never committed) with `AUTOCAB_KEY`,
-`TELEGRAM_BOT_TOKEN`, `CHAT_ID` and `TELEGRAM_WEBHOOK_SECRET`, plus the D1
+`TELEGRAM_BOT_TOKEN`, `CHAT_ID` and `TELEGRAM_WEBHOOK_SECRET` (and, for the
+Autocab side, `AUTOCAB_USERNAME`, `AUTOCAB_PASSWORD`, `ADMIN_KEY`,
+`AUTOCAB_CHAT_USERS`, `AUTOCAB_CHAT_PASSWORD`, `LISTENER_KEY`), plus the D1
 schema applied to the local database:
 
 ```bash
@@ -152,6 +199,22 @@ npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
 npx wrangler d1 execute chat-db --remote --file=schemas.sql
 npx wrangler deploy
 ```
+
+**Updating a database from before 15 Dec 2026:** run the migration, then the
+schema, **before** deploying this version of `worker.js` (the old Worker runs
+fine on the new database; the new Worker does not on the old one). Neither
+deletes or rewrites a message, thread or setting:
+
+```bash
+npx wrangler d1 execute chat-db --remote --file=migration-2026-12-15.sql
+npx wrangler d1 execute chat-db --remote --file=schemas.sql
+npx wrangler deploy
+railway up --service listener
+```
+
+`CHAT_ID` must be the operators' supergroup's exact ID (`-100…`): the webhook
+ignores every other chat, and stores a reply only from a passenger's topic.
+Everyone in that group is trusted to answer passengers.
 
 Then register the Telegram webhook with the same `TELEGRAM_WEBHOOK_SECRET`
 and `allowed_updates` of `["message","callback_query"]` — see

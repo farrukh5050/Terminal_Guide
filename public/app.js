@@ -327,7 +327,7 @@ function nextStep() {
     // Notify the office via Telegram — only for real bookings; browse-mode
     // users have no booking ID and the backend would reject the call.
     if (state.mode !== 'browse' && state.bookingId) {
-      api.arrived({ bookingId: state.bookingId, terminal: state.terminal })
+      api.arrived({ ...chatParams(), terminal: state.terminal })
         .catch(err => console.error('Arrival notification failed:', err));
     }
     showView('arrived');
@@ -520,7 +520,7 @@ async function confirmDispatch(e) {
   setLoading(els.dispatchConfirm, true);
   try {
     await api.dispatch({
-      bookingId: state.bookingId,
+      ...chatParams(),
       terminal: state.booking?.terminal || null
     });
     closeDispatchDialog();
@@ -714,33 +714,36 @@ function isChatDialogOpen() {
   return els.chatDialog && els.chatDialog.hasAttribute('open');
 }
 
-/* A passenger with a real booking chats on their booking thread. Anyone
-   without one (browse mode, or just opening chat from the footer) gets a
-   stable anonymous guest ID, persisted in localStorage so their conversation
-   — and the operator's replies — survive a page reload. */
+/* This browser's own random ID, persisted in localStorage so the conversation
+   — and the operator's replies — survive a page reload. It is the whole
+   conversation for anyone without a booking (browse mode, or just opening
+   chat from the footer), and with a booking it keeps the chat to this
+   browser: the server never shows a booking's chat to a different one.
+   Nobody must be able to guess it, hence crypto and not Math.random. */
+function newBrowserId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+}
+
 function getGuestId() {
   try {
     let id = localStorage.getItem('streetcars.guestId');
     if (!id) {
-      id = (crypto.randomUUID && crypto.randomUUID()) ||
-           ('g-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
+      id = newBrowserId();
       localStorage.setItem('streetcars.guestId', id);
     }
     return id;
   } catch {
     // localStorage blocked (private mode) — fall back to a per-session id so
     // chat still works until the tab closes.
-    if (!getGuestId._memo) {
-      getGuestId._memo = 'g-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
-    }
+    if (!getGuestId._memo) getGuestId._memo = newBrowserId();
     return getGuestId._memo;
   }
 }
 
-/* The identifier the chat API should use right now: the booking if we have
-   one, otherwise the guest token. */
+/* The identifiers the chat API should use right now: always this browser's
+   ID, plus the booking if we have one. */
 function chatParams() {
-  return state.bookingId ? { bookingId: state.bookingId } : { guestId: getGuestId() };
+  return { bookingId: state.bookingId || undefined, guestId: getGuestId() };
 }
 
 function setChatUnread(count) {
@@ -832,6 +835,8 @@ async function fetchChatMessages() {
     renderChatMessages(messages || []);
   } catch (err) {
     console.error('Chat fetch failed:', err);
+    // The booking has finished (or never existed): asking again changes nothing.
+    if (err.code === 'gone') stopChatPolling();
   }
 }
 
@@ -972,21 +977,21 @@ const api = {
     return res.json();
   },
 
-  async arrived({ bookingId, terminal }) {
+  async arrived({ bookingId, guestId, terminal }) {
     const res = await fetch(`${API_BASE}/api/arrived`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bookingId, terminal })
+      body: JSON.stringify({ bookingId, guestId, terminal })
     });
     if (!res.ok) throw new ApiError('Service unavailable', 'server');
     return res.json();
   },
 
-  async dispatch({ bookingId, terminal }) {
+  async dispatch({ bookingId, guestId, terminal }) {
     const res = await fetch(`${API_BASE}/api/dispatch`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bookingId, terminal })
+      body: JSON.stringify({ bookingId, guestId, terminal })
     });
     if (!res.ok) throw new ApiError('Could not dispatch', 'server');
     return res.json();
@@ -1006,9 +1011,10 @@ const api = {
   async getChatMessages({ bookingId, guestId }) {
     const params = new URLSearchParams();
     if (bookingId) params.set('bookingId', bookingId);
-    else if (guestId) params.set('guestId', guestId);
+    params.set('guestId', guestId);
     const res = await fetch(`${API_BASE}/api/chat/messages?${params.toString()}`);
 
+    if (res.status === 404 || res.status === 410) throw new ApiError('Booking no longer active', 'gone');
     if (!res.ok) throw new ApiError('Could not load messages', 'server');
     return res.json();
   },

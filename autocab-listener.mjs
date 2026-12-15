@@ -9,18 +9,20 @@
        node --env-file=.env.listener autocab-listener.mjs
 
    .env.listener (not committed):
-       AUTOCAB_USERNAME=   any Autocab user; it only reads
-       AUTOCAB_PASSWORD=
+       AUTOCAB_USERNAME=   an Autocab user no person works as (the Worker's
+       AUTOCAB_PASSWORD=   own will do): it only reads, and is never alerted
        WORKER_URL=         https://api-manair.bshire.co.uk
-       ADMIN_KEY=          the Worker's ADMIN_KEY secret
+       LISTENER_KEY=       the Worker's LISTENER_KEY secret (or ADMIN_KEY=,
+                           while the Worker has no LISTENER_KEY)
 
    It keeps nothing on disk. Every time it connects it also reads the last
    couple of days of Autocab's message history and posts the pool replies
    again: the Worker ignores a message id it already has, so nothing shows
    twice, and replies sent while this was down or the Worker was failing
-   are picked up. When the socket goes quiet, a ping fails (which is also
-   how an expired login shows) or the Worker cannot be reached, it closes
-   the connection and starts again from the login.
+   are picked up. A reply the Worker cannot take just now is tried a few
+   more times. When that is not enough, the socket goes quiet or a ping
+   fails (which is also how an expired login shows), it closes the
+   connection and starts again from the login.
 ============================================================ */
 import { pathToFileURL } from 'node:url';
 
@@ -29,18 +31,20 @@ const CLIENT_PROTOCOL = '2.1';
 const HUB = JSON.stringify([{ name: 'bookinganddispatchhub' }]);
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-let config;          // { username, password, workerUrl, adminKey }
+let config;          // { username, password, workerUrl, key }
 let bots = new Set(); // Autocab user ids of the chat pool
 let socket = null;
 let stopped = false;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const timeout = () => AbortSignal.timeout(30000);
+// How long to wait before each further try at something that failed for now.
+const RETRY_WAITS = [2000, 5000, 15000];
 
 function worker(path, body) {
     return fetch(config.workerUrl + path, {
         method: body ? 'POST' : 'GET',
-        headers: { 'Authorization': `Bearer ${config.adminKey}`, 'Content-Type': 'application/json' },
+        headers: { 'Authorization': `Bearer ${config.key}`, 'Content-Type': 'application/json' },
         body: body && JSON.stringify(body),
         signal: timeout()
     });
@@ -48,8 +52,10 @@ function worker(path, body) {
 
 // Post one operator message to the Worker, if it is a reply to a pool user.
 // The hub and the history carry every operator's messages: the rest are dropped here.
-// Throws when the Worker cannot take it, which ends the connection; the next
-// one finds the reply again in Autocab's history.
+// A broadcast, or a message to several people, is never a reply to a passenger.
+// When the Worker cannot take it for now, it is tried a few more times; then
+// this throws, which ends the connection, and the next one finds the reply
+// again in Autocab's history.
 async function forward(message) {
     const to = message?.recipientIds;
 
@@ -57,19 +63,43 @@ async function forward(message) {
         return;
     }
 
-    const response = await worker('/api/autocab/reply', {
-        id: message.id,
-        recipientId: to[0],
-        message: message.message,
-        sentTime: message.sentTime
-    });
+    for (let attempt = 0; ; attempt++) {
+        let failure;
 
-    if (response.status >= 500) {
-        throw new Error(`Worker failed: ${response.status}`);
-    }
-    if (!response.ok) {
-        // A wrong key or a message the Worker will not have: trying again changes nothing.
-        console.error(`Worker refused Autocab message ${message.id}: ${response.status}`);
+        try {
+            const response = await worker('/api/autocab/reply', {
+                id: message.id,
+                senderId: message.senderId,
+                recipientId: to[0],
+                message: message.message,
+                sentTime: message.sentTime
+            });
+
+            if (response.ok) {
+                // Delivered only when the Worker says so, about this very message.
+                const ack = await response.json().catch(() => null);
+
+                if (ack?.id === message.id && typeof ack.stored === 'boolean') {
+                    return;
+                }
+
+                failure = 'Worker did not acknowledge';
+            } else if (response.status >= 500 || response.status === 429) {
+                failure = `Worker failed: ${response.status}`;
+            } else {
+                // A wrong key or a message the Worker will not have: trying again changes nothing.
+                console.error(`Worker refused Autocab message ${message.id}: ${response.status}`);
+                return;
+            }
+        } catch (error) {
+            failure = `Worker unreachable: ${error.message}`;
+        }
+
+        if (attempt >= RETRY_WAITS.length) {
+            throw new Error(failure);
+        }
+
+        await sleep(RETRY_WAITS[attempt]);
     }
 }
 
@@ -188,6 +218,23 @@ function connect(session, connectionToken) {
         const send = message => {
             sending = sending.then(() => forward(message)).catch(error => close(error.message));
         };
+        // Replies sent while nobody was listening. A failed read is tried again
+        // while this connection lasts; the live replies do not wait for it.
+        const recover = async () => {
+            for (let attempt = 0; !closed; attempt++) {
+                try {
+                    (await history(session)).forEach(send);
+                    return;
+                } catch (error) {
+                    if (attempt >= RETRY_WAITS.length) {
+                        console.error(`${error.message}: replies sent while disconnected were not recovered`);
+                        return;
+                    }
+
+                    await sleep(RETRY_WAITS[attempt]);
+                }
+            }
+        };
 
         // A dead socket does not always say so: no frame for a minute (Autocab
         // sends a keep-alive every few seconds), or no start within 10 seconds.
@@ -224,9 +271,7 @@ function connect(session, connectionToken) {
                         signalr(session, '/signalr/ping', {}, 'Ping failed').catch(error => close(error.message));
                     }, 30000));
 
-                    history(session).then(messages => messages.forEach(send), error => {
-                        console.error(`${error.message}: replies sent while disconnected were not recovered`);
-                    });
+                    recover();
                 } catch (error) {
                     close(error.message);
                 }
@@ -263,8 +308,9 @@ export async function run(settings) {
 
     while (!stopped) {
         try {
-            // Asked on every connect, so a pool user added later is picked up.
-            const pool = await worker('/api/autocab/bots');
+            // Asked on every connect, so a pool user added later is picked up. It
+            // also tells the Worker which user this is, so it is never alerted.
+            const pool = await worker(`/api/autocab/bots?listener=${encodeURIComponent(config.username)}`);
 
             if (!pool.ok) {
                 throw new Error(`Worker pool lookup failed: ${pool.status}`);
@@ -304,17 +350,18 @@ export function stop() {
 
 // Only when run as a program, so the test can import run() and stop().
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-    const { AUTOCAB_USERNAME, AUTOCAB_PASSWORD, WORKER_URL, ADMIN_KEY } = process.env;
+    const { AUTOCAB_USERNAME, AUTOCAB_PASSWORD, WORKER_URL } = process.env;
+    const key = process.env.LISTENER_KEY || process.env.ADMIN_KEY;
 
-    if (!AUTOCAB_USERNAME || !AUTOCAB_PASSWORD || !WORKER_URL || !ADMIN_KEY) {
-        console.error('Need AUTOCAB_USERNAME, AUTOCAB_PASSWORD, WORKER_URL and ADMIN_KEY');
+    if (!AUTOCAB_USERNAME || !AUTOCAB_PASSWORD || !WORKER_URL || !key) {
+        console.error('Need AUTOCAB_USERNAME, AUTOCAB_PASSWORD, WORKER_URL and LISTENER_KEY');
         process.exitCode = 1;
     } else {
         run({
             username: AUTOCAB_USERNAME,
             password: AUTOCAB_PASSWORD,
             workerUrl: WORKER_URL.replace(/\/+$/, ''),
-            adminKey: ADMIN_KEY
+            key
         });
     }
 }

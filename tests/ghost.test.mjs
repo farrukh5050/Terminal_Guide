@@ -148,7 +148,7 @@ test('a passenger chat message also alerts signed-in operators, and survives Aut
   t.after(() => db.close());
   db.exec(readFileSync(new URL('../schemas.sql', import.meta.url), 'utf8'));
   const env = {
-    TELEGRAM_BOT_TOKEN: 'test-token', CHAT_ID: 'test-chat', AUTOCAB_USERNAME: 'bot', AUTOCAB_PASSWORD: 'pw',
+    TELEGRAM_BOT_TOKEN: 'test-token', CHAT_ID: 'test-chat', AUTOCAB_USERNAME: 'bot', AUTOCAB_PASSWORD: 'pw', AUTOCAB_KEY: 'key',
     DB: { prepare(sql) {
       const statement = db.prepare(sql);
       return { bind(...params) {
@@ -167,6 +167,7 @@ test('a passenger chat message also alerts signed-in operators, and survives Aut
       return Response.json({ ok: true, result: { message_thread_id: 9001 } });
     }
     if (!autocabUp) return new Response('', { status: 500 });
+    if (url.includes('/booking/v1/booking/')) return Response.json({}); // a live booking
     if (url.endsWith('/login/authenticate')) {
       return Response.json({ token: `h.${btoa(JSON.stringify({ aud: 300 }))}.s`, url: 'https://ghost.test:29003' });
     }
@@ -179,7 +180,7 @@ test('a passenger chat message also alerts signed-in operators, and survives Aut
     return Response.json({});
   });
   const send = message => worker.fetch(new Request('https://test/api/chat/send', {
-    method: 'POST', body: JSON.stringify({ bookingId: '18777900', terminal: 'T2', message })
+    method: 'POST', body: JSON.stringify({ bookingId: '18777900', guestId: 'browser-0001', terminal: 'T2', message })
   }), env);
 
   assert.equal((await send('Where is my driver?')).status, 200);

@@ -13,21 +13,29 @@
      POST /api/arrived                    → passenger arrived at pickup spot
      POST /api/dispatch                   → passenger confirmed; office dispatches
      POST /api/chat/send                  → passenger → Telegram topic, stored in D1
-     GET  /api/chat/messages?bookingId=…  → chat history for the browser
-                            ?guestId=…     (guest conversations key on guestId)
+     GET  /api/chat/messages?guestId=…    → chat history for the browser. guestId is
+                            &bookingId=…   the browser's own random id, always sent;
+                                           bookingId as well when there is a booking.
      POST /api/telegram-webhook           → operator replies inbound from Telegram,
                                             stored as 'op' rows against the topic's
-                                            thread. Guarded by TELEGRAM_WEBHOOK_SECRET;
+                                            thread. Guarded by TELEGRAM_WEBHOOK_SECRET
+                                            and CHAT_ID (our group only);
                                             registered with setWebhook (step 7 below).
+
+     Every route that takes a booking id checks with Autocab that the booking
+     is real and still live (checkBooking), and the ones a passenger can
+     repeat are rate limited (LIMITS).
      GET  /api/operators/online           → operators signed in to Autocab right now.
                                             Needs "Authorization: Bearer <ADMIN_KEY>".
      POST /api/operators/message          → { message, usernames } sent as an Autocab
                                             operator message. Same ADMIN_KEY header.
      GET  /api/autocab/bots               → Autocab user ids of the chat pool.
-     POST /api/autocab/reply              → { id, recipientId, message, sentTime }: an
-                                            operator's Autocab reply to a pool user,
-                                            stored in that passenger's chat. Both are
-                                            for autocab-listener.mjs, same ADMIN_KEY header.
+     POST /api/autocab/reply              → { id, senderId, recipientId, message,
+                                            sentTime }: an operator's Autocab reply to
+                                            a pool user, stored in that passenger's
+                                            chat. Both are for autocab-listener.mjs,
+                                            with LISTENER_KEY in the same header
+                                            (ADMIN_KEY while LISTENER_KEY is unset).
      anything else                        → 404
 
    ============================================================
@@ -35,8 +43,12 @@
    ============================================================
    threads    threadId (PK) · convKey (UNIQUE) · name
 
-     convKey is 'booking:<8-digit-id>' or 'guest:<token>', built by
-     resolveConversation() — the only key shape any query should use.
+     convKey is 'booking:<8-digit-id>:<browser id>' or 'guest:<browser id>',
+     built by resolveConversation() — the only key shape any query should
+     use. The browser id is what keeps one browser out of another's chat: a
+     booking id is not a secret. ('booking:<8-digit-id>' alone is a
+     conversation from before browsers had ids, or an arrival or dispatch
+     notice from an old page; no browser can read it.)
      threadId is Telegram's message_thread_id, the true passenger ↔ topic
      mapping; never parse booking ids out of message text.
 
@@ -47,16 +59,22 @@
    messages   id (PK) · threadId · source ('px'|'op') · fromUser
               ('passenger'|'operator') · text · timestamp (ms since epoch)
 
-     plus autocabId, Autocab's message id on a reply that came from Autocab
-     (UNIQUE, so the same reply is never stored twice).
+     plus autocabId, Autocab's message id on a reply that came from Autocab,
+     and telegramId, Telegram's update id on one that came from Telegram
+     (both UNIQUE, so the same reply is never stored twice), and senderId,
+     the Autocab user who wrote an Autocab reply.
 
      Written only through putChatMessage(). One row per message means no
      read-modify-write, so passenger and operator writes cannot trample
      each other the way they could in KV. Read back by handleChatMessages(),
      which maps fromUser → `from` for the frontend.
 
-   chat_bots  username (PK) · userId · convKey · assignedAt · lastUsed
-              the Autocab chat pool: see "Autocab chat pool" below.
+   chat_bots  username (PK) · userId · convKey · assignedAt · lastUsed · reused
+              the Autocab chat pool: see "Autocab chat pool" below, which
+              also explains chat_refs (each conversation's "#412" code)
+              and chat_audience (who a conversation's messages went to).
+
+   rate_limits  key (PK) · windowStart · count — see "Rate limits" below.
 
    ============================================================
    DEPLOYING (one-off setup)
@@ -90,10 +108,10 @@
       wrangler.toml and fails with "couldn't find a D1 DB" from anywhere else.
 
       schemas.sql uses IF NOT EXISTS, so it can be reapplied to create
-      missing tables and indexes without deleting existing data. A database
-      from before Autocab replies needs this once first, as IF NOT EXISTS
-      cannot add a column:
-        wrangler d1 execute chat-db --remote --command "ALTER TABLE messages ADD COLUMN autocabId INTEGER"
+      missing tables and indexes without deleting existing data. IF NOT EXISTS
+      cannot add a column, so a database from before 15 Dec 2026 needs this
+      once first, and before the new worker.js is deployed:
+        wrangler d1 execute chat-db --remote --file=./migration-2026-12-15.sql
 
    5. Secrets — all four are required. Mirror them in .dev.vars for local
       dev (that file is not committed):
@@ -111,6 +129,10 @@
       chat alerts end "(reply in Telegram)", as before:
         wrangler secret put AUTOCAB_CHAT_USERS       # pool usernames: chat1,chat2,chat3
         wrangler secret put AUTOCAB_CHAT_PASSWORD    # the one password they share
+
+      Optional: a key for autocab-listener.mjs alone, so the machine running
+      it does not hold ADMIN_KEY. Once set, give the listener the same value:
+        wrangler secret put LISTENER_KEY             # any long random string
 
       wrangler secret put only works on a Worker that already exists, so run
       these after the first deploy — otherwise it offers to create an empty
@@ -206,7 +228,7 @@ export default {
     // GET /api/booking/{8-digit-id}
     const bookingMatch = url.pathname.match(/^\/api\/booking\/(\d{8})$/);
     if (request.method === 'GET' && bookingMatch) {
-      return handleBookingLookup(bookingMatch[1], env, cors);
+      return handleBookingLookup(request, bookingMatch[1], env, cors);
     }
 
     // POST /api/callback
@@ -273,17 +295,21 @@ async function handleTelegramWebhook(request, env, cors) {
   }
 
   const update = await request.json();
+  // Only the operators' own supergroup counts: the bot can be added to any
+  // group, and whoever is in the real one is trusted to answer passengers.
+  const fromOurGroup = chat => String(chat?.id) === String(env.CHAT_ID);
 
   // A marshal tapped a location button in the "Location" topic. Button taps
   // arrive as callback_query (not a message), so handle them before the
   // passenger-reply logic below.
   if (update.callback_query) {
+    if (!fromOurGroup(update.callback_query.message?.chat)) return jsonResponse({ ok: true }, 200, cors);
     return handleMarshalCallback(update.callback_query, env, cors);
   }
 
   const message = update.message || update.edited_message;
 
-  if (!message || message.from?.is_bot) {
+  if (!message || message.from?.is_bot || !fromOurGroup(message.chat)) {
     return jsonResponse({ ok: true }, 200, cors)
   }
 
@@ -302,11 +328,13 @@ async function handleTelegramWebhook(request, env, cors) {
   // messages (which use Date.now()).
   const timestamp = (message.date ? message.date * 1000 : Date.now());
 
-  await putChatMessage(env, threadId, timestamp, 'op', {
-    from: 'operator',
-    text: message.text,
-    timestamp
-  });
+  // Stored only in a topic that belongs to a passenger conversation (not the
+  // General or Location topic), and once per update: Telegram sends an update
+  // again when our answer was slow, and the unique index on telegramId drops it.
+  await env.DB.prepare(
+    `INSERT OR IGNORE INTO messages (threadId, source, fromUser, text, timestamp, telegramId)
+     SELECT threadId, 'op', 'operator', ?, ?, ? FROM threads WHERE threadId = ?`
+  ).bind(message.text, timestamp, update.update_id ?? null, threadId).run();
 
   return jsonResponse({ ok: true }, 200, cors);
 }
@@ -429,10 +457,13 @@ async function handleChatSend(request, env, cors, ctx) {
     return jsonResponse({ error: 'Invalid request' }, 400, cors);
   }
 
-  const { bookingId, guestId, terminal, message } = body || {};
+  const { bookingId, guestId, message } = body || {};
+  const terminal = cleanTerminal(body?.terminal);
 
+  // Chat always needs the browser's own id: it is what keeps one browser out
+  // of another's conversation.
   const conv = resolveConversation(bookingId, guestId);
-  if (!conv) {
+  if (!conv || !conv.guestId) {
     return jsonResponse({ error: 'Invalid conversation' }, 400, cors);
   }
   if (!message || !String(message).trim()) {
@@ -440,6 +471,15 @@ async function handleChatSend(request, env, cors, ctx) {
   }
 
   const trimmed = String(message).trim();
+  if (trimmed.length > 1000) {
+    return jsonResponse({ error: 'Message is too long' }, 400, cors);
+  }
+  if (await overLimit(env, 'chat', conv.key) || await overLimit(env, 'ip', clientIp(request))) {
+    return tooMany(cors);
+  }
+  const refusal = conv.bookingId && await bookingRefusal(request, env, cors, conv.bookingId);
+  if (refusal) return refusal;
+
   const timestamp = Date.now();
 
   // The topic title already carries booking + terminal, so the chat body
@@ -474,20 +514,36 @@ async function handleChatSend(request, env, cors, ctx) {
 // Autocab failing must never break passenger chat.
 async function alertOperators(env, conv, message) {
   try {
-    const pool = chatPool(env).map(name => name.toLowerCase());
-    // The pool users show as signed in too; they are not operators.
+    // The pool, the worker's own user and the listener's user show as signed
+    // in too; they are programs, not operators.
+    const listener = await env.DB.prepare('SELECT value FROM settings WHERE key = ?').bind(LISTENER_USER_KEY).first();
+    const programs = [...chatPool(env), env.AUTOCAB_USERNAME, listener?.value]
+      .filter(Boolean).map(name => name.toLowerCase());
     const online = (await loggedInOperators(env)).map(o => o.operator)
-      .filter(name => !pool.includes(name.toLowerCase()));
-    const bot = online.length ? await claimChatBot(env, conv.key) : null;
+      .filter(name => !programs.includes(name.toLowerCase()));
+    const recipients = await operatorRecipients(env, online);
+    const bot = recipients.length ? await claimChatBot(env, conv.key) : null;
     if (bot) {
       try {
-        await messageOperators(env, message, online, bot);
+        // Written down before the message goes out, so even an instant reply
+        // finds its sender on the list (see handleAutocabChat).
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO chat_audience (convKey, userId, username)
+           SELECT ?, value ->> 'id', value ->> 'username' FROM json_each(?)`
+        ).bind(conv.key, JSON.stringify(recipients)).run();
+        // The conversation's code, the same for as long as it lives. It leads
+        // the message because a reply that starts with it cannot go astray.
+        const { ref } = await env.DB.prepare(
+          `INSERT INTO chat_refs (convKey) VALUES (?)
+           ON CONFLICT(convKey) DO UPDATE SET convKey = excluded.convKey RETURNING ref`
+        ).bind(conv.key).first();
+        await sendOperatorMessage(env, `#${ref} ${message}`, recipients, bot);
         return;
       } catch (error) {
         console.error('Chat pool user could not send, alerting instead:', error);
       }
     }
-    await messageOperators(env, `${message} (reply in Telegram)`, online);
+    await sendOperatorMessage(env, `${message} (reply in Telegram)`, recipients);
   } catch (error) {
     console.error('Autocab alert failed:', error);
   }
@@ -500,9 +556,12 @@ async function handleChatMessages(request, env, cors) {
     url.searchParams.get('guestId')
   );
 
-  if (!conv) {
+  if (!conv || !conv.guestId) {
     return jsonResponse({ error: 'Invalid conversation' }, 400, cors);
   }
+  // Cached for a couple of minutes, so the 3-second poll does not call Autocab.
+  const refusal = conv.bookingId && await bookingRefusal(request, env, cors, conv.bookingId);
+  if (refusal) return refusal;
 
   const thread = await env.DB.prepare(
     'SELECT threadId FROM threads WHERE convKey = ?'
@@ -530,36 +589,78 @@ async function putChatMessage(env, threadId, timestamp, source, payload) {
 /* ============================================================
    Booking lookup
 ============================================================ */
-async function handleBookingLookup(bookingId, env, cors) {
+const BOOKING_TTL_MS = 2 * 60 * 1000;
+const BOOKING_ERRORS = {
+  404: 'Booking not found',
+  // Autocab has archived it (completed, cancelled, etc.): there is no live
+  // driver to track, so the frontend asks the customer to call us.
+  410: 'Booking is no longer active',
+  429: 'Too many requests',
+  500: 'Service not configured',
+  502: 'Upstream error',
+  503: 'Service unavailable'
+};
+// bookingId -> { code, at }. ponytail: per isolate, so each isolate asks Autocab
+// once per booking every two minutes; move it to D1 if that is ever too many.
+const bookingCache = new Map();
+
+// Is this a real booking that is still live? Answers with the status code the
+// passenger's request should get: 200, or a key of BOOKING_ERRORS. Every route
+// that acts on a booking id asks, not only the first lookup. `fresh` skips the
+// cache and also returns Autocab's booking, for the lookup itself.
+async function checkBooking(env, ip, bookingId, fresh) {
+  const cached = bookingCache.get(bookingId);
+  if (!fresh && cached && Date.now() - cached.at < BOOKING_TTL_MS) return cached;
   if (!env.AUTOCAB_KEY) {
     console.error('AUTOCAB_KEY secret not set');
-    return jsonResponse({ error: 'Service not configured' }, 500, cors);
+    return { code: 500 };
   }
+  // Someone trying ids until one works: no more answers for a while.
+  if (await overLimit(env, 'guess', ip, 0)) return { code: 429 };
 
+  let code, booking;
   try {
-    // 1. Check to see if the job is Completed or Cancelled before getting the tracking link
-    const bookingStatusRes = await fetch(
+    const res = await fetch(
       `https://autocab-api.azure-api.net/booking/v1/booking/${bookingId}`,
       { headers: { 'Ocp-Apim-Subscription-Key': env.AUTOCAB_KEY } }
     );
-
-    if (bookingStatusRes.status === 404) {
-      return jsonResponse({ error: 'Booking not found' }, 404, cors);
+    code = res.status === 404 ? 404 : res.ok ? 200 : 502;
+    if (res.ok) {
+      booking = await res.json();
+      if (booking.archivedBooking) code = 410;
     }
-    if (!bookingStatusRes.ok) {
-      return jsonResponse({ error: 'Upstream error' }, 502, cors);
-    }
+  } catch (err) {
+    console.error('Booking check failed:', err);
+    code = 503;
+  }
 
-    const bookingStatus = await bookingStatusRes.json();
+  if (code >= 500) {
+    // Autocab is not answering: a booking it confirmed earlier carries on.
+    return !fresh && cached?.code === 200 ? cached : { code };
+  }
+  if (code !== 200) await overLimit(env, 'guess', ip);
+  if (code !== 404) {
+    if (bookingCache.size > 1000) bookingCache.clear();
+    bookingCache.set(bookingId, { code, at: Date.now() });
+  }
+  return { code, booking };
+}
 
-    // If Autocab has archived this booking (completed, cancelled, etc.),
-    // there's no live driver to track. Tell the frontend so it can ask
-    // the customer to call us. 410 Gone is the semantically-correct
-    // status for "this resource existed but no longer does."
-    if (bookingStatus.archivedBooking) {
-      return jsonResponse({ error: 'Booking is no longer active' }, 410, cors);
-    }
+// A Response refusing the request when the booking is not live, else null.
+async function bookingRefusal(request, env, cors, bookingId) {
+  const { code } = await checkBooking(env, clientIp(request), bookingId);
+  return code === 200 ? null : jsonResponse({ error: BOOKING_ERRORS[code] }, code, cors);
+}
 
+async function handleBookingLookup(request, bookingId, env, cors) {
+  // 1. Is the job real, and not Completed or Cancelled?
+  const checked = await checkBooking(env, clientIp(request), bookingId, true);
+  if (checked.code !== 200) {
+    return jsonResponse({ error: BOOKING_ERRORS[checked.code] }, checked.code, cors);
+  }
+  const bookingStatus = checked.booking;
+
+  try {
     // 2. Get the live tracking URL
     const trackingRes = await fetch(
       `https://autocab-api.azure-api.net/booking/v1/trackingLink/${bookingId}`,
@@ -653,21 +754,26 @@ async function handleArrival(request, env, cors) {
     return jsonResponse({ error: 'Invalid request' }, 400, cors);
   }
 
-  const { bookingId, terminal } = body || {};
+  const { bookingId, guestId } = body || {};
+  const terminal = cleanTerminal(body?.terminal);
 
   // bookingId must be a real 8-digit ID — browse-mode "arrivals" are
   // walkthrough exploration, not actual passengers, so the frontend
   // shouldn't be calling this endpoint without one.
-  if (!/^\d{8}$/.test(String(bookingId || ''))) {
+  const conv = resolveConversation(bookingId, guestId);
+  if (conv?.kind !== 'booking') {
     return jsonResponse({ error: 'Invalid booking ID' }, 400, cors);
   }
+  const refusal = await passengerNoticeRefusal(request, env, cors, bookingId);
+  if (refusal) return refusal;
 
-  // Forward to Telegram so the office sees the passenger is waiting.
-  if (env.TELEGRAM_BOT_TOKEN && env.CHAT_ID) {
+  // Forward to Telegram so the office sees the passenger is waiting. Told a
+  // few times it is told enough: later repeats are accepted and not sent.
+  if (env.TELEGRAM_BOT_TOKEN && env.CHAT_ID && !await overLimit(env, 'notify', `arrived:${bookingId}`)) {
     try {
       await sendToConversation(
         env,
-        bookingConversation(bookingId),
+        conv,
         terminal,
         `🚖 Passenger has arrived\n\n` +
         `Booking: ${bookingId}\n` +
@@ -702,17 +808,22 @@ async function handleDispatch(request, env, cors) {
     return jsonResponse({ error: 'Invalid request' }, 400, cors);
   }
 
-  const { bookingId, terminal } = body || {};
+  const { bookingId, guestId } = body || {};
+  const terminal = cleanTerminal(body?.terminal);
 
-  if (!/^\d{8}$/.test(String(bookingId || ''))) {
+  const conv = resolveConversation(bookingId, guestId);
+  if (conv?.kind !== 'booking') {
     return jsonResponse({ error: 'Invalid booking ID' }, 400, cors);
   }
+  const refusal = await passengerNoticeRefusal(request, env, cors, bookingId);
+  if (refusal) return refusal;
 
-  if (env.TELEGRAM_BOT_TOKEN && env.CHAT_ID) {
+  // A reload or a second tap succeeds without paging the office again.
+  if (env.TELEGRAM_BOT_TOKEN && env.CHAT_ID && !await overLimit(env, 'notify', `dispatch:${bookingId}`)) {
     try {
       await sendToConversation(
         env,
-        bookingConversation(bookingId),
+        conv,
         terminal,
         `🚨 CUSTOMER HAS ARRIVED - DISPATCH CAR\n` +
         `Booking: ${bookingId}` +
@@ -746,7 +857,10 @@ async function handleCallback(request, env, cors) {
     return jsonResponse({ error: 'Invalid request' }, 400, cors);
   }
 
-  const { bookingId, phone, message } = body || {};
+  const { bookingId } = body || {};
+  // Both end up in a Telegram message: text only, and no longer than a person would type.
+  const phone = String(body?.phone ?? '').trim().slice(0, 30);
+  const message = String(body?.message ?? '').trim().slice(0, 1000);
 
   // bookingId is optional (browse-mode users have no booking yet). If
   // it IS supplied, it must look like a real 8-digit ID.
@@ -764,6 +878,11 @@ async function handleCallback(request, env, cors) {
 
   const hasBooking = bookingId != null && bookingId !== '';
 
+  if (await overLimit(env, 'callback', clientIp(request))) return tooMany(cors);
+  // ...and belong to a live booking, like every other request that names one.
+  const refusal = hasBooking && await bookingRefusal(request, env, cors, String(bookingId));
+  if (refusal) return refusal;
+
   // Forward message to telegram chat
   if (env.TELEGRAM_BOT_TOKEN && env.CHAT_ID) {
     try {
@@ -780,12 +899,10 @@ async function handleCallback(request, env, cors) {
     }
   }
 
-  // Always log to Worker logs so the office can see it via `wrangler tail`
+  // Logged without the phone number or the message: those go to Telegram only.
   console.log(JSON.stringify({
     type: 'callback_request',
     bookingId: hasBooking ? bookingId : null,
-    phone,
-    message: message || null,
     timestamp: new Date().toISOString()
   }));
 
@@ -817,6 +934,57 @@ async function sendTelegram(env, text) {
 /* ============================================================
    Helpers
 ============================================================ */
+const clientIp = request => request.headers.get('CF-Connecting-IP') || 'unknown';
+const tooMany = cors => jsonResponse({ error: 'Too many requests' }, 429, cors);
+// The terminal ends up in a Telegram topic name: a terminal code or nothing.
+const cleanTerminal = terminal => /^T\d$/.test(terminal) ? terminal : null;
+
+// Arrival and dispatch: the caller is not flooding us, and the booking is live.
+async function passengerNoticeRefusal(request, env, cors, bookingId) {
+  if (await overLimit(env, 'ip', clientIp(request))) return tooMany(cors);
+  return bookingRefusal(request, env, cors, String(bookingId));
+}
+
+/* ============================================================
+   Rate limits — [most allowed, per this many ms], counted in D1 so
+   every isolate shares them. Sized so that a passenger, or a few
+   behind one airport Wi-Fi address, never meets one.
+============================================================ */
+const MINUTE = 60 * 1000;
+const LIMITS = {
+  guess: [20, 10 * MINUTE],    // booking ids that turned out wrong or finished, per address
+  chat: [20, 5 * MINUTE],      // chat messages in one conversation
+  ip: [120, 10 * MINUTE],      // chat messages and notifications, per address
+  notify: [3, 10 * MINUTE],    // the same arrival or dispatch notice for one booking
+  callback: [5, 10 * MINUTE]   // callback requests, per address
+};
+
+// Count `add` more of this kind against `id`, and say whether that is over the
+// limit; add 0 only looks. A limit that cannot be counted (D1 down, table not
+// created yet) lets the request through: it guards against abuse, and must not
+// be the thing that stops a passenger reaching the office.
+async function overLimit(env, kind, id, add = 1) {
+  const [max, windowMs] = LIMITS[kind];
+  const now = Date.now();
+  try {
+    // ponytail: old rows are swept now and then; a cron would be tidier if this table ever matters.
+    if (Math.random() < 0.01) {
+      await env.DB.prepare('DELETE FROM rate_limits WHERE windowStart < ?').bind(now - 24 * 60 * MINUTE).run();
+    }
+    const row = await env.DB.prepare(
+      `INSERT INTO rate_limits (key, windowStart, count) VALUES (?1, ?2, ?3)
+       ON CONFLICT(key) DO UPDATE SET
+         count = CASE WHEN windowStart <= ?4 THEN ?3 ELSE count + ?3 END,
+         windowStart = CASE WHEN windowStart <= ?4 THEN ?2 ELSE windowStart END
+       RETURNING count`
+    ).bind(`${kind}:${id}`, now, add, now - windowMs).first();
+    return row.count > max;
+  } catch (error) {
+    console.error('Rate limit not counted:', error.message);
+    return false;
+  }
+}
+
 function corsHeaders(origin) {
   const headers = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -877,7 +1045,7 @@ async function ghostLogin(env, chatUser) {
     .bind(account.key, JSON.stringify(session), Date.now()).run();
   if (chatUser) {
     // A reply names its pool user by Autocab id, and only a login tells us that id.
-    await env.DB.prepare(`INSERT INTO chat_bots (username, lastUsed, userId) VALUES (?, 0, ?)
+    await env.DB.prepare(`INSERT INTO chat_bots (username, lastUsed, reused, userId) VALUES (?, 0, 0, ?)
       ON CONFLICT(username) DO UPDATE SET userId = excluded.userId`)
       .bind(chatUser, ghostUserId(session.token)).run();
   }
@@ -934,14 +1102,23 @@ async function loggedInOperators(env) {
 // from the worker's own Autocab user, or from chatUser when given. Returns the
 // usernames it was sent to; names Autocab does not know are dropped.
 async function messageOperators(env, message, usernames, chatUser) {
+  return sendOperatorMessage(env, message, await operatorRecipients(env, usernames), chatUser);
+}
+
+// The Autocab users behind these usernames, as { id, username }.
+async function operatorRecipients(env, usernames) {
   const res = await ghostFetch(env, '/api/ghostcompanion/v1/users');
   if (!res.ok) throw new Error(`User list failed: ${res.status}`);
   const wanted = new Set(usernames.map(name => name.toLowerCase()));
   // The user list carries staff personal details: use id and username only,
   // and never log or return the rows. Users with operator messages switched
   // off in Autocab are left out.
-  const recipients = (await res.json())
-    .filter(user => wanted.has(user.username.toLowerCase()) && user.receiveOperatorMessage !== false);
+  return (await res.json())
+    .filter(user => wanted.has(user.username.toLowerCase()) && user.receiveOperatorMessage !== false)
+    .map(user => ({ id: user.id, username: user.username }));
+}
+
+async function sendOperatorMessage(env, message, recipients, chatUser) {
   // Autocab refuses a message with more than 10 recipients, so they go in tens.
   for (let i = 0; i < recipients.length; i += 10) {
     const sent = await ghostFetch(env, '/api/ghostcompanion/v1/users/{me}/messages', {
@@ -966,6 +1143,17 @@ async function messageOperators(env, message, usernames, chatUser) {
    from that user, and a reply addressed to that user belongs to that
    conversation. autocab-listener.mjs holds the socket the replies
    arrive on (a Worker cannot) and posts each one here.
+
+   The pool is small, so its users are reused, and then a reply to one
+   could be answering a message it sent for an earlier passenger: an
+   old popup still on screen looks the same to us as a new one. No wait
+   before reuse rules that out. So every message leads with its
+   conversation's code ("#412 ..."), and handleAutocabChat delivers:
+     - a reply that starts with a code, to that code's conversation,
+       however late it is and whichever pool user it was sent to;
+     - a reply with no code, only while its pool user has never spoken
+       for any other conversation (chat_bots.reused = 0);
+     - anything else, to nobody: see reportUnrouted().
 ============================================================ */
 const CHAT_BOT_IDLE_MS = 60 * 60 * 1000;
 
@@ -973,19 +1161,20 @@ const chatPool = env => (env.AUTOCAB_CHAT_USERS || '').split(',').map(name => na
 
 // The pool user for this conversation: the one it already has, else one never
 // used, else the one quiet longest if that is over an hour. Null when all
-// are busy. One UPDATE, so two conversations cannot take the same user.
-// ponytail: an operator answering a reused user's OLD message reaches its new
-// passenger. A bigger pool or a longer CHAT_BOT_IDLE_MS makes that rarer.
+// are busy. One UPDATE, so two conversations cannot take the same user, and
+// the same UPDATE marks a user reused the moment it is given a second
+// conversation: from then on a reply to it needs its code.
 async function claimChatBot(env, convKey) {
   const pool = chatPool(env);
   if (!pool.length) return null;
   const now = Date.now();
   await env.DB.prepare(
-    `INSERT OR IGNORE INTO chat_bots (username, lastUsed) VALUES ${pool.map(() => '(?, 0)').join(', ')}`
+    `INSERT OR IGNORE INTO chat_bots (username, lastUsed, reused) VALUES ${pool.map(() => '(?, 0, 0)').join(', ')}`
   ).bind(...pool).run();
   const bot = await env.DB.prepare(
     `UPDATE chat_bots SET
        assignedAt = CASE WHEN convKey IS ?1 THEN assignedAt ELSE ?2 END,
+       reused = CASE WHEN convKey IS NULL OR convKey IS ?1 THEN reused ELSE 1 END,
        convKey = ?1, lastUsed = ?2
      WHERE username = (
        SELECT username FROM chat_bots
@@ -1010,43 +1199,113 @@ async function chatBotIds(env) {
   return results.map(row => row.userId);
 }
 
-// For autocab-listener.mjs. Fails closed without ADMIN_KEY: anyone who could
-// post here could put words in an operator's mouth.
+const LISTENER_USER_KEY = 'listener:username';
+
+// For autocab-listener.mjs, which presents LISTENER_KEY: a key of its own, so
+// the machine running it holds nothing that opens the operator routes. Until
+// LISTENER_KEY is set it is ADMIN_KEY, as before. Fails closed without either:
+// anyone who could post here could put words in an operator's mouth.
 async function handleAutocabChat(request, env, cors) {
-  if (!env.ADMIN_KEY || request.headers.get('Authorization') !== `Bearer ${env.ADMIN_KEY}`) {
+  const key = env.LISTENER_KEY || env.ADMIN_KEY;
+  if (!key || request.headers.get('Authorization') !== `Bearer ${key}`) {
     return jsonResponse({ error: 'Forbidden' }, 403, cors);
   }
   try {
-    if (request.method === 'GET') return jsonResponse({ userIds: await chatBotIds(env) }, 200, cors);
+    if (request.method === 'GET') {
+      // The listener says which Autocab user it signs in as, so that user is
+      // never alerted as if it were an operator.
+      const listener = new URL(request.url).searchParams.get('listener');
+      if (listener) {
+        await env.DB.prepare(`INSERT INTO settings (key, value, updatedAt) VALUES (?, ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt`)
+          .bind(LISTENER_USER_KEY, listener, Date.now()).run();
+      }
+      return jsonResponse({ userIds: await chatBotIds(env) }, 200, cors);
+    }
 
     // One operator message, as Autocab gave it.
     const m = await request.json().catch(() => null);
     const sent = Date.parse(m?.sentTime);
-    if (!Number.isSafeInteger(m?.id) || !Number.isSafeInteger(m.recipientId) ||
+    if (!Number.isSafeInteger(m?.id) || !Number.isSafeInteger(m.recipientId) || !Number.isSafeInteger(m.senderId) ||
         typeof m.message !== 'string' || !m.message.trim() || Number.isNaN(sent)) {
-      return jsonResponse({ error: 'Need id, recipientId, message and sentTime' }, 400, cors);
+      return jsonResponse({ error: 'Need id, senderId, recipientId, message and sentTime' }, 400, cors);
     }
     const text = m.message.trim();
-    // Stored in the conversation its pool user holds, unless it was sent before
-    // the user was given that conversation (an old reply found in history; a
-    // minute's grace for the two clocks). The unique index on autocabId makes a
-    // repeat a no-op, so the listener may send the same reply again and again.
-    const stored = await env.DB.prepare(
-      `INSERT OR IGNORE INTO messages (threadId, source, fromUser, text, timestamp, autocabId)
-       SELECT t.threadId, 'op', 'operator', ?, ?, ?
-       FROM chat_bots b JOIN threads t ON t.convKey = b.convKey
-       WHERE b.userId = ? AND b.assignedAt <= ?
-       RETURNING threadId`
-    ).bind(text, Date.now(), m.id, m.recipientId, sent + 60000).first();
+    const now = Date.now();
+    // Either way it is stored only when its sender is someone that
+    // conversation was sent to (chat_audience), and the unique index on
+    // autocabId makes a repeat a no-op, so the listener may send the same reply
+    // again and again.
+    const insert = `INSERT OR IGNORE INTO messages (threadId, source, fromUser, text, timestamp, autocabId, senderId)`;
+    const coded = text.match(/^#\s?(\d{1,9})\b[\s:,.-]*(.*)$/s);
+    const body = coded ? coded[2].trim() : text;
+    let stored = null;
+    if (coded && body) {
+      // "#412 Two minutes": conversation 412's, whichever pool user it was sent to.
+      stored = await env.DB.prepare(
+        `${insert} SELECT t.threadId, 'op', 'operator', ?, ?, ?, ?
+         FROM chat_refs r JOIN threads t ON t.convKey = r.convKey
+         JOIN chat_audience a ON a.convKey = r.convKey AND a.userId = ?
+         WHERE r.ref = ? AND EXISTS (SELECT 1 FROM chat_bots WHERE userId = ?)
+         RETURNING threadId`
+      ).bind(body, now, m.id, m.senderId, m.senderId, Number(coded[1]), m.recipientId).first();
+    } else if (!coded) {
+      // No code: the conversation its pool user holds, while that is the only
+      // one the user has ever held. Nor a message from before it held it (a
+      // stray one found in history; a minute's grace for the two clocks).
+      stored = await env.DB.prepare(
+        `${insert} SELECT t.threadId, 'op', 'operator', ?, ?, ?, ?
+         FROM chat_bots b JOIN threads t ON t.convKey = b.convKey
+         JOIN chat_audience a ON a.convKey = b.convKey AND a.userId = ?
+         WHERE b.userId = ? AND b.reused = 0 AND b.assignedAt <= ?
+         RETURNING threadId`
+      ).bind(body, now, m.id, m.senderId, m.senderId, m.recipientId, sent + 60000).first();
+    }
     if (stored) {
       // Show it in the Telegram topic too, so nobody there answers a second time.
-      await sendMessageToTopic(env, stored.threadId, `↩️ Autocab reply: ${text}`)
+      await sendMessageToTopic(env, stored.threadId, `↩️ Autocab reply: ${body}`)
         .catch(error => console.error('Telegram copy of Autocab reply failed:', error));
+    } else {
+      // A reply to a pool user that reached nobody is kept under thread 0,
+      // which no passenger's history reads. Keeping its Autocab id is what
+      // makes the decision final and stops it being reported at every replay;
+      // a reply already stored, delivered or not, is ignored here.
+      const unrouted = await env.DB.prepare(
+        `${insert} SELECT 0, 'unrouted', 'operator', ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM chat_bots WHERE userId = ?) RETURNING id`
+      ).bind(text, now, m.id, m.senderId, m.recipientId).first();
+      if (unrouted) await reportUnrouted(env, m, text, now - sent < 15 * MINUTE);
     }
-    return jsonResponse({ stored: Boolean(stored) }, 200, cors);
+    // The id comes back so the listener knows which message this answer is for.
+    return jsonResponse({ id: m.id, stored: Boolean(stored) }, 200, cors);
   } catch (error) {
     console.error('Autocab chat request failed:', error);
     return jsonResponse({ error: error.message }, 502, cors);
+  }
+}
+
+// An Autocab reply that could not be tied to one passenger for certain was
+// shown to none. Say so where people will see it: in Telegram, in the topic of
+// the conversation its pool user holds now (the likeliest one; an operator can
+// retype it there) or else the group itself, and, unless the reply is an old
+// one found in history, in Autocab to whoever wrote it.
+async function reportUnrouted(env, m, text, recent) {
+  const likely = await env.DB.prepare(
+    `SELECT t.threadId FROM chat_bots b JOIN threads t ON t.convKey = b.convKey WHERE b.userId = ?`
+  ).bind(m.recipientId).first();
+  const who = await env.DB.prepare('SELECT username FROM chat_audience WHERE userId = ? LIMIT 1').bind(m.senderId).first();
+  const flag = `⚠️ Autocab reply from ${who?.username || 'an operator'} was NOT shown to any passenger ` +
+    `(it did not start with a passenger's # code):\n${text}`;
+  const general = () => sendTelegram(env, flag);
+  await (likely
+    ? sendMessageToTopic(env, likely.threadId, `${flag}\n\nIf it was for this passenger, send it here.`).catch(general)
+    : general()
+  ).catch(error => console.error('Telegram notice of an unrouted Autocab reply failed:', error));
+  if (recent && env.AUTOCAB_USERNAME) {
+    await sendOperatorMessage(env,
+      '⚠️ Your last reply was NOT sent to the passenger. Reply again and start with the # code ' +
+      'from the passenger\'s message, for example: #412 On his way', [{ id: m.senderId }]
+    ).catch(error => console.error('Autocab notice of an unrouted reply failed:', error));
   }
 }
 
@@ -1100,23 +1359,20 @@ function jsonResponse(data, status, cors) {
    (generated and persisted client-side) so passengers without a booking
    can still chat. Returns null if neither is valid. */
 function resolveConversation(bookingId, guestId) {
+  // guestId is the browser's own random id (app.js keeps it in localStorage).
+  // It becomes part of a conversation key and a Telegram topic name, so keep it
+  // to a strict opaque-token shape — never arbitrary text.
+  const browser = /^[A-Za-z0-9-]{8,64}$/.test(String(guestId ?? '')) ? String(guestId) : null;
   if (bookingId != null && bookingId !== '') {
     if (!/^\d{8}$/.test(String(bookingId))) return null;
-    return { kind: 'booking', key: `booking:${bookingId}`, bookingId: String(bookingId) };
+    // A booking's chat belongs to the browser that started it: a booking id is
+    // easy to come by, so on its own it must not open someone else's
+    // conversation. Without a browser id (an arrival or dispatch notice from an
+    // old page) the key is the bare booking, which no browser can read.
+    const key = browser ? `booking:${bookingId}:${browser}` : `booking:${bookingId}`;
+    return { kind: 'booking', key, bookingId: String(bookingId), guestId: browser };
   }
-  if (guestId != null && guestId !== '') {
-    // This value becomes part of a conversation key and a Telegram topic name, so
-    // keep it to a strict opaque-token shape — never arbitrary text.
-    if (!/^[A-Za-z0-9-]{8,64}$/.test(String(guestId))) return null;
-    return { kind: 'guest', key: `guest:${guestId}`, guestId: String(guestId) };
-  }
-  return null;
-}
-
-// Booking-keyed conversation, for the arrival/dispatch callers that hold a
-// booking ID rather than a resolved conversation.
-function bookingConversation(bookingId) {
-  return { kind: 'booking', key: `booking:${bookingId}`, bookingId: String(bookingId) };
+  return browser && { kind: 'guest', key: `guest:${browser}`, guestId: browser };
 }
 
 // Every passenger -> Telegram message goes through here. Operators delete

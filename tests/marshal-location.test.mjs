@@ -59,7 +59,7 @@ test('marshal selections persist in SQLite and populate the passenger directions
       method: 'POST',
       headers: { 'X-Telegram-Bot-Api-Secret-Token': 'test-secret' },
       body: JSON.stringify({ callback_query: {
-        id: `tap-${spot}`, data: `marshal:${spot}`, message: { message_id: 123 }
+        id: `tap-${spot}`, data: `marshal:${spot}`, message: { message_id: 123, chat: { id: 'test-chat' } }
       } })
     }), env);
     assert.equal(response.status, 200);
@@ -77,6 +77,17 @@ test('marshal selections persist in SQLite and populate the passenger directions
     assert.equal(els.marshalBtn.href, location.mapsUrl);
     assert.ok(els.marshalBtnLabel.textContent.includes(location.label));
   }
+
+  // The same tap in some other group the bot was added to changes nothing.
+  const foreign = await worker.fetch(new Request('https://example.test/api/telegram-webhook', {
+    method: 'POST',
+    headers: { 'X-Telegram-Bot-Api-Secret-Token': 'test-secret' },
+    body: JSON.stringify({ callback_query: {
+      id: 'tap-foreign', data: 'marshal:starbucks', message: { message_id: 5, chat: { id: 'another-chat' } }
+    } })
+  }), env);
+  assert.equal(foreign.status, 200);
+  assert.equal((await getLocation()).spot, 'elevators');
 
   db.prepare('UPDATE settings SET value = ?').run('unknown-spot');
   assert.deepEqual(await getLocation(), { available: false });
