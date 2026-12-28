@@ -510,8 +510,10 @@ async function handleChatSend(request, env, cors, ctx) {
 // Message every operator signed in to Autocab, from the conversation's own
 // pool user so a Reply in Autocab finds its way back. With no pool user to be
 // had, or one that cannot send, it is an alert from the worker's own user that
-// says where to reply. Best effort: these endpoints are undocumented, and
-// Autocab failing must never break passenger chat.
+// says where to reply. A null conv is a one-way notice (a callback request):
+// no pool user, no audience, and nothing telling the operator to reply.
+// Best effort: these endpoints are undocumented, and Autocab failing must
+// never break passenger chat.
 async function alertOperators(env, conv, message) {
   try {
     // The pool, the worker's own user and the listener's user show as signed
@@ -522,7 +524,7 @@ async function alertOperators(env, conv, message) {
     const online = (await loggedInOperators(env)).map(o => o.operator)
       .filter(name => !programs.includes(name.toLowerCase()));
     const recipients = await operatorRecipients(env, online);
-    const bot = recipients.length ? await claimChatBot(env, conv.key) : null;
+    const bot = conv && recipients.length ? await claimChatBot(env, conv.key) : null;
     if (bot) {
       try {
         // Written down before the message goes out, so even an instant reply
@@ -537,7 +539,7 @@ async function alertOperators(env, conv, message) {
         console.error('Chat pool user could not send, alerting instead:', error);
       }
     }
-    await sendOperatorMessage(env, `${message} (reply in Telegram)`, recipients);
+    await sendOperatorMessage(env, conv ? `${message} (reply in Telegram)` : message, recipients);
   } catch (error) {
     console.error('Autocab alert failed:', error);
   }
@@ -878,32 +880,12 @@ async function handleCallback(request, env, cors, ctx) {
   const refusal = hasBooking && await bookingRefusal(request, env, cors, String(bookingId));
   if (refusal) return refusal;
 
-  // Into the passenger's own topic when we know which browser is asking, so an
-  // operator's reply reaches them instead of dying in the group's General tab.
-  // Not stored: this is a one-way notice, not part of the chat history.
-  // Browse mode with no browser id has no conversation: that still goes to the
-  // group, where it is a notice rather than a thread.
-  const conv = resolveConversation(bookingId, body?.guestId);
+  // One-way: the office rings back, so a callback opens no topic, claims no
+  // pool user and joins no conversation. It goes to the group's General tab
+  // and, for whoever is on shift, straight onto their Autocab screen.
   const summary = [phone && `Please call me on ${phone}`, message].filter(Boolean).join(' - ');
 
-  if (conv && conv.guestId) {
-    const terminal = cleanTerminal(body?.terminal);
-
-    try {
-      await sendToConversation(env, conv, terminal, `📞 Callback request\n${summary}`);
-    } catch (err) {
-      console.error('Callback delivery failed:', err);
-      // Unlike the old General-tab send, this one matters: let the dialog
-      // show its error rather than confirm a request nobody received.
-      return jsonResponse({ error: 'Notification failed' }, 502, cors);
-    }
-    // Reply in Autocab lands back in this chat.
-    if (env.AUTOCAB_USERNAME && env.AUTOCAB_PASSWORD) {
-      const who = conv.kind === 'booking' ? topicName(conv.bookingId, terminal) : guestTopicName(conv.guestId);
-      const alert = alertOperators(env, conv, `📞 ${who}: ${summary.slice(0, 400)}`);
-      if (ctx) ctx.waitUntil(alert); else await alert;
-    }
-  } else if (env.TELEGRAM_BOT_TOKEN && env.CHAT_ID) {
+  if (env.TELEGRAM_BOT_TOKEN && env.CHAT_ID) {
     try {
       await sendTelegram(
         env,
@@ -916,6 +898,18 @@ async function handleCallback(request, env, cors, ctx) {
       console.error('Webhook delivery failed:', err);
       // Nobody can reply to this one anyway — log it and let the passenger go.
     }
+  }
+
+  // The same popup live chat raises, but from the worker's own user: there is
+  // no chat to reply into, so no pool user is tied up holding one open.
+  if (env.AUTOCAB_USERNAME && env.AUTOCAB_PASSWORD) {
+    const terminal = cleanTerminal(body?.terminal);
+    const who = hasBooking
+      ? `BK ${bookingId}${terminal ? ` · ${terminal}` : ''}`
+      : 'Guest';
+    const alert = alertOperators(env, null, `📞 ${who}: ${summary.slice(0, 400)}`);
+    // The passenger should not wait on Autocab.
+    if (ctx) ctx.waitUntil(alert); else await alert;
   }
 
   // Logged without the phone number or the message: those go to Telegram only.

@@ -180,3 +180,30 @@ test('without a chat pool the alert is the old one', async t => {
   await send('18777900', 'Where is my driver?');
   assert.deepEqual(autocab, [{ from: 300, message: '💬 BK 18777900 · T2: Where is my driver? (reply in Telegram)', recipientIds: [360] }]);
 });
+
+// A callback is the office ringing back, not a chat: it must not open a topic,
+// claim a pool user or put the passenger in a conversation nobody will answer.
+test('a callback request alerts operators without claiming a pool user', async t => {
+  const { db, autocab, telegram, call } = await setup(t, 'chat1, chat2');
+
+  const callback = (body) => call('/api/callback', body, null);
+
+  assert.equal((await callback({ guestId: BROWSER, message: 'Test Callback Message', phone: '07415440806' })).status, 200);
+  assert.equal((await callback({ bookingId: '18777900', guestId: BROWSER, terminal: 'T2', phone: '07415440806' })).status, 200);
+  assert.equal((await callback({ bookingId: '18777901', guestId: BROWSER, message: 'No terminal yet' })).status, 200);
+
+  // From the worker's own user (300), never a pool user, and with no
+  // "(reply in Telegram)" tail: there is nothing to reply to.
+  assert.deepEqual(autocab, [
+    { from: 300, message: '📞 Guest: Please call me on 07415440806 - Test Callback Message', recipientIds: [360] },
+    { from: 300, message: '📞 BK 18777900 · T2: Please call me on 07415440806', recipientIds: [360] },
+    { from: 300, message: '📞 BK 18777901: No terminal yet', recipientIds: [360] }
+  ]);
+
+  // Telegram gets the group notice only: no topic was created for any of them.
+  assert.equal(telegram.filter(text => text.startsWith('📞 Callback request')).length, 3);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM threads').get().count, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM chat_bots WHERE convKey IS NOT NULL').get().count, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM chat_audience').get().count, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM messages').get().count, 0);
+});
