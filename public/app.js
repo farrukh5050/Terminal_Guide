@@ -21,7 +21,7 @@ const ROUTES = {
     key: 't2',
     badgeColour: '#2D5F3F',
     steps: [
-      { time: '30s', direction: 'left',    photo: 'photos/t2-step1.jpg' },
+      { time: '30s', direction: 'left', photo: 'photos/t2-step1.jpg' },
       { time: '45s', direction: 'forward', photo: 'photos/t2-step2.jpg' },
       { time: '30s', direction: 'forward', photo: 'photos/t2-step3.jpg' },
       { time: '45s', direction: 'forward', photo: 'photos/t2-step4.jpg' }
@@ -32,11 +32,11 @@ const ROUTES = {
     key: 't3',
     badgeColour: '#2A4A6B',
     steps: [
-      { time: '30s', direction: 'left',    photo: 'photos/t3-step1.jpg' },
+      { time: '30s', direction: 'left', photo: 'photos/t3-step1.jpg' },
       { time: '45s', direction: 'forward', photo: 'photos/t3-step2.jpg' },
-      { time: '30s', direction: 'right',   photo: 'photos/t3-step3.jpg' },
-      { time: '45s', direction: 'left',    photo: 'photos/t3-step4.jpg' },
-      { time: '30s', direction: 'right',   photo: 'photos/t3-step5.jpg' },
+      { time: '30s', direction: 'right', photo: 'photos/t3-step3.jpg' },
+      { time: '45s', direction: 'left', photo: 'photos/t3-step4.jpg' },
+      { time: '30s', direction: 'right', photo: 'photos/t3-step5.jpg' },
       { time: '30s', direction: 'forward', photo: 'photos/t3-step6.jpg' }
     ],
     pickup: { photo: 'photos/t3-pickup.jpg' }
@@ -44,12 +44,12 @@ const ROUTES = {
 };
 
 /* Translation helpers for route copy */
-function routeName(id)            { return t('route.' + ROUTES[id].key + '.name'); }
-function routeDetail(id)          { return t('route.' + ROUTES[id].key + '.detail'); }
+function routeName(id) { return t('route.' + ROUTES[id].key + '.name'); }
+function routeDetail(id) { return t('route.' + ROUTES[id].key + '.detail'); }
 function stepInstruction(id, idx) { return t('route.' + ROUTES[id].key + '.step' + (idx + 1) + '.instruction'); }
-function stepDetail(id, idx)      { return t('route.' + ROUTES[id].key + '.step' + (idx + 1) + '.detail'); }
-function pickupSpot(id)           { return t('route.' + ROUTES[id].key + '.pickup.spot'); }
-function pickupDetail(id)         { return t('route.' + ROUTES[id].key + '.pickup.detail'); }
+function stepDetail(id, idx) { return t('route.' + ROUTES[id].key + '.step' + (idx + 1) + '.detail'); }
+function pickupSpot(id) { return t('route.' + ROUTES[id].key + '.pickup.spot'); }
+function pickupDetail(id) { return t('route.' + ROUTES[id].key + '.pickup.detail'); }
 
 /* Tiny HTML escape so translations are safe to inject via innerHTML */
 function esc(s) {
@@ -77,76 +77,76 @@ const $ = (id) => document.getElementById(id);
 
 const els = {
   views: {
-    entry:    $('view-entry'),
-    booking:  $('view-booking'),
-    picker:   $('view-picker'),
-    nav:      $('view-nav'),
-    arrived:  $('view-arrived')
+    entry: $('view-entry'),
+    booking: $('view-booking'),
+    picker: $('view-picker'),
+    nav: $('view-nav'),
+    arrived: $('view-arrived')
   },
   // Entry
-  entryYes:       $('entry-yes'),
-  entryNo:        $('entry-no'),
-  bookNow:        $('book-now'),
+  entryYes: $('entry-yes'),
+  entryNo: $('entry-no'),
+  bookNow: $('book-now'),
   // Booking
-  bookingForm:    $('booking-form'),
-  bookingInput:   $('booking-input'),
-  bookingError:   $('booking-error'),
-  bookingSubmit:  $('booking-submit'),
+  bookingForm: $('booking-form'),
+  bookingInput: $('booking-input'),
+  bookingError: $('booking-error'),
+  bookingSubmit: $('booking-submit'),
   // Picker
-  pickerEyebrow:  $('picker-eyebrow'),
-  terminalsList:  $('terminals-list'),
+  pickerEyebrow: $('picker-eyebrow'),
+  terminalsList: $('terminals-list'),
   // Nav
-  backBtn:        $('back-btn'),
-  nextBtn:        $('next-btn'),
-  progressSteps:  $('progress-steps'),
+  backBtn: $('back-btn'),
+  nextBtn: $('next-btn'),
+  progressSteps: $('progress-steps'),
   stepProgressLabel: $('step-progress-label'),
-  stepPhoto:      $('step-photo'),
-  stepInstruction:$('step-instruction'),
-  stepDetail:     $('step-detail'),
+  stepPhoto: $('step-photo'),
+  stepInstruction: $('step-instruction'),
+  stepDetail: $('step-detail'),
   // Arrived
-  pickupPhoto:    $('pickup-photo'),
-  pickupSpot:     $('pickup-spot'),
-  pickupDetail:   $('pickup-detail'),
-  driverAvatar:   $('driver-avatar'),
-  driverName:     $('driver-name'),
-  driverVehicle:  $('driver-vehicle'),
-  trackBtn:       $('track-btn'),
-  marshalBtn:      $('marshal-btn'),
+  pickupPhoto: $('pickup-photo'),
+  pickupSpot: $('pickup-spot'),
+  pickupDetail: $('pickup-detail'),
+  driverAvatar: $('driver-avatar'),
+  driverName: $('driver-name'),
+  driverVehicle: $('driver-vehicle'),
+  trackBtn: $('track-btn'),
+  marshalBtn: $('marshal-btn'),
   marshalBtnLabel: $('marshal-btn-label'),
   // Dialog
-  dialog:             $('callback-dialog'),
-  dialogForm:         $('callback-form'),
-  dialogClose:        $('dialog-close'),
-  dialogCancel:       $('dialog-cancel'),
-  dialogSubmit:       $('dialog-submit'),
-  dialogError:        $('dialog-error'),
-  dialogFormView:     $('dialog-form-view'),
-  dialogSuccessView:  $('dialog-success-view'),
-  dialogDone:         $('dialog-done'),
-  previewPhone:       $('preview-phone'),
-  previewMessage:     $('preview-message'),
-  previewPhoneRow:    $('preview-phone-row'),
-  previewMessageRow:  $('preview-message-row'),
-  callbackPhone:      $('callback-phone'),
-  callbackMessage:    $('callback-message'),
+  dialog: $('callback-dialog'),
+  dialogForm: $('callback-form'),
+  dialogClose: $('dialog-close'),
+  dialogCancel: $('dialog-cancel'),
+  dialogSubmit: $('dialog-submit'),
+  dialogError: $('dialog-error'),
+  dialogFormView: $('dialog-form-view'),
+  dialogSuccessView: $('dialog-success-view'),
+  dialogDone: $('dialog-done'),
+  previewPhone: $('preview-phone'),
+  previewMessage: $('preview-message'),
+  previewPhoneRow: $('preview-phone-row'),
+  previewMessageRow: $('preview-message-row'),
+  callbackPhone: $('callback-phone'),
+  callbackMessage: $('callback-message'),
   // Arrived (browse mode)
-  arrivedILandedBtn:  $('arrived-i-landed-btn'),
+  arrivedILandedBtn: $('arrived-i-landed-btn'),
   // Dispatch confirmation dialog
-  dispatchDialog:   $('dispatch-dialog'),
-  dispatchForm:     $('dispatch-form'),
-  dispatchCancel:   $('dispatch-cancel'),
-  dispatchConfirm:  $('dispatch-confirm'),
-  dispatchError:    $('dispatch-error'),
+  dispatchDialog: $('dispatch-dialog'),
+  dispatchForm: $('dispatch-form'),
+  dispatchCancel: $('dispatch-cancel'),
+  dispatchConfirm: $('dispatch-confirm'),
+  dispatchError: $('dispatch-error'),
   // Live chat (Telegram-backed)
-  chatDialog:        $('chat-dialog'),
-  chatDialogClose:   $('chat-dialog-close'),
-  chatMessages:      $('chat-messages'),
-  chatForm:          $('chat-form'),
-  chatInput:         $('chat-input'),
+  chatDialog: $('chat-dialog'),
+  chatDialogClose: $('chat-dialog-close'),
+  chatMessages: $('chat-messages'),
+  chatForm: $('chat-form'),
+  chatInput: $('chat-input'),
   // Persistent contact footer (shown on every view)
   footerCallbackBtn: $('footer-callback-btn'),
-  footerChatBtn:     $('footer-chat-btn'),
-  footerChatBadge:   $('footer-chat-badge'),
+  footerChatBtn: $('footer-chat-btn'),
+  footerChatBadge: $('footer-chat-badge'),
 };
 
 /* ============================================================
@@ -252,11 +252,11 @@ function updatePickerEyebrow() {
 ============================================================ */
 const ARROW_PATHS = {
   forward: 'M12 4v16M6 10l6-6 6 6',
-  back:    'M12 20V4M6 14l6 6 6-6',
-  left:    'M4 12h16M10 6l-6 6 6 6',
-  right:   'M20 12H4M14 6l6 6-6 6',
-  up:      'M12 4v16M6 10l6-6 6 6',
-  down:    'M12 4v16M6 14l6 6 6-6'
+  back: 'M12 20V4M6 14l6 6 6-6',
+  left: 'M4 12h16M10 6l-6 6 6 6',
+  right: 'M20 12H4M14 6l6 6-6 6',
+  up: 'M12 4v16M6 10l6-6 6 6',
+  down: 'M12 4v16M6 14l6 6 6-6'
 };
 
 function buildPhotoHTML(step, hint, alt) {
@@ -360,7 +360,7 @@ function renderArrived() {
   els.pickupSpot.textContent = spot;
   els.pickupDetail.textContent = pickupDetail(state.terminal);
 
-  if (booking.status === 'pending'){
+  if (booking.status === 'pending') {
     els.driverName.textContent = booking.message || 'Driver will be dispatched soon';
     els.driverVehicle.textContent = '';
     els.driverAvatar.textContent = '…';
@@ -466,7 +466,8 @@ async function submitDialog(e) {
   setLoading(els.dialogSubmit, true);
   try {
     await api.requestCallback({
-      bookingId: state.bookingId,
+      ...chatParams(),
+      terminal: state.terminal,
       phone,
       message
     });
@@ -604,7 +605,7 @@ function init() {
   });
   els.bookNow.addEventListener('click', (e) => {
     e.preventDefault();
-    window.open('https://eb3.autocab.net/#/33162', target='_blank');
+    window.open('https://eb3.autocab.net/#/33162', target = '_blank');
   })
 
   els.backBtn.addEventListener('click', prevStep);
@@ -791,7 +792,7 @@ function renderChatThread() {
 
   els.chatMessages.innerHTML = all.map(msg => {
     const pending = msg.pending ? ' chat-message--pending' : '';
-    const failed  = msg.failed  ? ' chat-message--failed'  : '';
+    const failed = msg.failed ? ' chat-message--failed' : '';
     return `
       <div class="chat-message chat-message--${esc(msg.from)}${pending}${failed}">
         <div class="chat-message__bubble">${esc(msg.text)}</div>
@@ -967,11 +968,11 @@ const api = {
     return res.json();
   },
 
-  async requestCallback({ bookingId, phone, message }) {
+  async requestCallback({ bookingId, guestId, terminal, phone, message }) {
     const res = await fetch(`${API_BASE}/api/callback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bookingId, phone, message: message || '' })
+      body: JSON.stringify({ bookingId, guestId, terminal, phone, message: message || '' })
     });
     if (!res.ok) throw new ApiError('Could not send', 'server');
     return res.json();
@@ -1000,7 +1001,7 @@ const api = {
   async sendChat({ bookingId, guestId, terminal, message }) {
     const res = await fetch(`${API_BASE}/api/chat/send`, {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ bookingId, guestId, terminal, message })
     });
 

@@ -233,7 +233,7 @@ export default {
 
     // POST /api/callback
     if (request.method === 'POST' && url.pathname === '/api/callback') {
-      return handleCallback(request, env, cors);
+      return handleCallback(request, env, cors, ctx);
     }
 
     // POST /api/arrived
@@ -278,7 +278,7 @@ export default {
 
     // GET /api/autocab/bots, POST /api/autocab/reply — for autocab-listener.mjs (ADMIN_KEY only)
     if ((request.method === 'GET' && url.pathname === '/api/autocab/bots') ||
-        (request.method === 'POST' && url.pathname === '/api/autocab/reply')) {
+      (request.method === 'POST' && url.pathname === '/api/autocab/reply')) {
       return handleAutocabChat(request, env, cors);
     }
 
@@ -372,8 +372,8 @@ async function handleMarshalCallback(cq, env, cors) {
     `INSERT INTO settings(key, value, updatedAt) VALUES (?,?,?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updatedAt = excluded.updatedAt`
   )
-  .bind(MARSHAL_LOCATION_KEY, spotId, Date.now())
-  .run();
+    .bind(MARSHAL_LOCATION_KEY, spotId, Date.now())
+    .run();
 
   // Toast on the marshal's screen — this also stops the button's spinner.
   await answerCallbackQuery(env, cq.id, `Location set: ${spot.label}`);
@@ -844,7 +844,7 @@ async function handleDispatch(request, env, cors) {
 /* ============================================================
    Callback / message request
 ============================================================ */
-async function handleCallback(request, env, cors) {
+async function handleCallback(request, env, cors, ctx) {
   let body;
   try {
     body = await request.json();
@@ -878,8 +878,32 @@ async function handleCallback(request, env, cors) {
   const refusal = hasBooking && await bookingRefusal(request, env, cors, String(bookingId));
   if (refusal) return refusal;
 
-  // Forward message to telegram chat
-  if (env.TELEGRAM_BOT_TOKEN && env.CHAT_ID) {
+  // Into the passenger's own topic when we know which browser is asking, so an
+  // operator's reply reaches them instead of dying in the group's General tab.
+  // Not stored: this is a one-way notice, not part of the chat history.
+  // Browse mode with no browser id has no conversation: that still goes to the
+  // group, where it is a notice rather than a thread.
+  const conv = resolveConversation(bookingId, body?.guestId);
+  const summary = [phone && `Please call me on ${phone}`, message].filter(Boolean).join(' - ');
+
+  if (conv && conv.guestId) {
+    const terminal = cleanTerminal(body?.terminal);
+
+    try {
+      await sendToConversation(env, conv, terminal, `📞 Callback request\n${summary}`);
+    } catch (err) {
+      console.error('Callback delivery failed:', err);
+      // Unlike the old General-tab send, this one matters: let the dialog
+      // show its error rather than confirm a request nobody received.
+      return jsonResponse({ error: 'Notification failed' }, 502, cors);
+    }
+    // Reply in Autocab lands back in this chat.
+    if (env.AUTOCAB_USERNAME && env.AUTOCAB_PASSWORD) {
+      const who = conv.kind === 'booking' ? topicName(conv.bookingId, terminal) : guestTopicName(conv.guestId);
+      const alert = alertOperators(env, conv, `📞 ${who}: ${summary.slice(0, 400)}`);
+      if (ctx) ctx.waitUntil(alert); else await alert;
+    }
+  } else if (env.TELEGRAM_BOT_TOKEN && env.CHAT_ID) {
     try {
       await sendTelegram(
         env,
@@ -890,7 +914,7 @@ async function handleCallback(request, env, cors) {
       );
     } catch (err) {
       console.error('Webhook delivery failed:', err);
-      // Don't fail the request — we've still logged it.
+      // Nobody can reply to this one anyway — log it and let the passenger go.
     }
   }
 
@@ -1241,7 +1265,7 @@ async function handleAutocabChat(request, env, cors) {
     const m = await request.json().catch(() => null);
     const sent = Date.parse(m?.sentTime);
     if (!Number.isSafeInteger(m?.id) || !Number.isSafeInteger(m.recipientId) || !Number.isSafeInteger(m.senderId) ||
-        typeof m.message !== 'string' || !m.message.trim() || Number.isNaN(sent)) {
+      typeof m.message !== 'string' || !m.message.trim() || Number.isNaN(sent)) {
       return jsonResponse({ error: 'Need id, senderId, recipientId, message and sentTime' }, 400, cors);
     }
     const text = m.message.trim();
@@ -1324,7 +1348,7 @@ async function handleOperators(request, env, cors) {
     }
     const { message, usernames } = await request.json().catch(() => ({}));
     if (typeof message !== 'string' || !message.trim() || message.length > 500 ||
-        !Array.isArray(usernames) || !usernames.length || usernames.some(name => typeof name !== 'string')) {
+      !Array.isArray(usernames) || !usernames.length || usernames.some(name => typeof name !== 'string')) {
       return jsonResponse({ error: 'Need message (max 500 chars) and usernames' }, 400, cors);
     }
     return jsonResponse({ sentTo: await messageOperators(env, message.trim(), usernames) }, 200, cors);
